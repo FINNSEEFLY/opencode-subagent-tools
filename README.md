@@ -4,7 +4,7 @@ Four tools for OpenCode V2 let an agent inspect and message subagent sessions. U
 
 > Plugin ID: `subagent-tools`. Default tool namespace: `subagent`.
 
-Requires OpenCode 2.4.6+; tested against 2.6.1.
+Requires OpenCode 2.4.6+; tested against 2.6.6.
 
 ## Quick start
 

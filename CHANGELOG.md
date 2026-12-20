@@ -21,7 +21,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - The bundled `subagent-tools` skill description names when to use it: launching a subagent, sending a message or follow-up to an existing child, managing child or descendant sessions, stuck or expensive children, and `<subagent>` reports. The skill body contrasts `send` with the built-in `subagent` tool.
 - The `ctx.session.list` compatibility error points to the README instead of naming a fixed OpenCode version.
 - Requires OpenCode 2.4.6+.
-- Tested against `@opencode/plugin` 2.6.1.
+- Tested against `@opencode/plugin` 2.6.6.
 
 ### Fixed
 
