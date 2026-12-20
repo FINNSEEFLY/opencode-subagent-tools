@@ -2,8 +2,48 @@
 
 All notable changes to this project are documented in this file.
 
-The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
-and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## 0.3.0 - 2026-12-21
+
+### Added
+
+- `activity` tool: a bounded, section-selected snapshot of one session. `maxChars` defaults to 4000 and accepts 200 to 12000. `include` accepts `state`, `background`, `pendingPermissions`, `toolCalls`, `lastText`, `lastError`, and `compactionSummary`. The `toolCalls` query selects calls by `scope`, `ids`, `name`, and `statuses`, applies `limit`, and projects `input`, `output`, `error`, and `metadata` fields without changing selection. Tool calls carry `id`, timestamps, durations, structured errors, file outputs, and metadata. `pendingPermissions` returns structured requests with resources, metadata, message, and source; `lastError` is structured; `backgroundJob` includes known job details. `toolCalls`, `lastText`, and `lastError` read messages after the latest completed compaction; `compactionSummary` comes from that compaction when it has a summary. Text output normalizes and escapes the session heading and pending-permission fields.
+- Background job details (`jobs`) in `backgroundJob` output for `list`, `usage`, `activity`, and `send` when the idle hook or shell event provides them.
+- Background shell jobs clear when a terminal shell completion notice arrives, without waiting for another idle snapshot. Stale shell jobs do not keep `list`, `usage`, or `activity` reporting background work, `active: true`, or a lagging usage marker.
+- `send` tool: `mode` selects `"steer"`, `"queue"`, or `"context"`. The default mode is `"steer"`. Its description names its job: sending an instruction, correction, or follow-up to an existing child, and warns against calling the built-in `subagent` tool with its `sessionID` for this, because it also steers a running child but requires an agent and has no queue, context, or resume:false mode. Non-boolean `resume` and non-string `text` or `description` are rejected with `Tool.Error`.
+- `readPolicy` option: `"none"`, `"descendants"`, or `"all"`. The default is `"descendants"`.
+
+### Changed
+
+- Reads default to the caller's subtree. `readPolicy: "all"` restores the old unrestricted reads.
+- The namespace description is `Inspect and message subagent sessions. Use send to steer, correct, or follow up with an already-launched subagent.`
+- The bundled `subagent-tools` skill description names when to use it: launching a subagent, sending a message or follow-up to an existing child, managing child or descendant sessions, stuck or expensive children, and `<subagent>` reports. The skill body contrasts `send` with the built-in `subagent` tool.
+- The `ctx.session.list` compatibility error points to the README instead of naming a fixed OpenCode version.
+- Requires OpenCode 2.4.6+.
+- Tested against `@opencode/plugin` 2.6.1.
+
+### Fixed
+
+- `list` rejects a non-integer or out-of-range `limit` with `Tool.Error` instead of clamping it, matching the documented input contract.
+- `list` text ages show days (`d`) after 24 hours instead of a running hour count.
+- `usage` normalizes `parentID`, omits it when invalid, and escapes it in text output.
+- `usage` rejects a non-boolean `includeDescendants` with `Tool.Error` instead of treating it as `false`.
+- `discoveryComplete` stays `true` when discovery finds exactly `maxDiscoveryNodes` nodes; it is `false` only when more nodes remain.
+
+### Removed
+
+- `cancel` and `cancel_descendants` tools and their docs. Use OpenCode's built-in `opencode.session.interrupt` tool to stop sessions.
+- `steer`, `queue`, and `context` tools and their docs; `send` replaces them.
+
+### Migration
+
+- `cancel` and `cancel_descendants` → OpenCode's built-in `opencode.session.interrupt`. It interrupts the session, cancels its background jobs, and stops its subagent subtree.
+- `steer` → `send({ mode: "steer" })`.
+- `queue` → `send({ mode: "queue" })`.
+- `context` → `send({ mode: "context" })`.
+- `readPolicy: "all"` restores old reads. The default `"descendants"` limits reads to the caller's subtree.
+- `readPolicy: "none"` disables `list`, `usage`, and `activity`.
 
 ## 0.2.2 - 2026-11-25
 

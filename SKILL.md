@@ -305,7 +305,7 @@ OpenCode runs subagents in the background. A `<subagent>` report arrives each ti
 
 ## Nested subagents
 
-Recent OpenCode releases create nested subagents by default; some builds default `experimental.subagent_depth` to `1`. Set it to at least `2` if nested subagents are disabled. This is an OpenCode setting, not a plugin option. The plugin can list, inspect, and send to nested descendants up to the configured limits. To stop nested sessions, use OpenCode's built-in stop mechanism. `activity` reads a grandchild like any descendant, but it still starts at the latest completed compaction. Use the intermediate parent as a relay or have the grandchild write a handoff file.
+Recent OpenCode releases create nested subagents by default; some builds default `experimental.subagent_depth` to `1`. Set it to at least `2` if nested subagents are disabled. This is an OpenCode setting, not a plugin option. The plugin can list, inspect, and send to nested descendants up to the configured limits. To stop nested sessions, use OpenCode's built-in stop mechanism. `activity` reads a grandchild like any descendant, but it still starts at the latest completed compaction.
 
 ## Limits
 
