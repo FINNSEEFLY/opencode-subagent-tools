@@ -4,7 +4,7 @@ import { TOOL, type ToolName } from "./tools/names";
 export const MAX_CURSOR_LENGTH = 512;
 export const CURSOR_VERSION = 1;
 
-const CURSOR_TOOLS: ReadonlySet<ToolName> = new Set([TOOL.list, TOOL.cancelDescendants]);
+const CURSOR_TOOLS: ReadonlySet<ToolName> = new Set([TOOL.list]);
 
 const isCursorTool = (value: unknown): value is ToolName =>
   typeof value === "string" && CURSOR_TOOLS.has(value as ToolName);

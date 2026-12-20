@@ -1,5 +1,12 @@
-import type { BackgroundJobStore } from "./background";
+import {
+  SHELL_COMPLETION_SOURCE,
+  SHELL_COMPLETION_STATES,
+  SHELL_STATUS,
+  normalizeBackgroundKey,
+  type BackgroundJobStore,
+} from "./background";
 import type { LiveStore } from "./live-state";
+import { asRecord } from "./record";
 import { normalizeSessionID } from "./session";
 import {
   BUSY_SESSION_STATUSES,
@@ -18,6 +25,8 @@ export const EVENT = {
   idle: "session.idle",
   shellStarted: "session.shell.started",
   shellEnded: "session.shell.ended",
+  synthetic: "session.synthetic",
+  inboxEnqueued: "session.inbox.enqueued",
 } as const;
 
 export type EventType = (typeof EVENT)[keyof typeof EVENT];
@@ -49,6 +58,8 @@ export const EVENT_META: Readonly<Record<EventType, EventMeta>> = {
   [EVENT.idle]: { kind: EVENT_KIND.terminal, status: RUN_STATUS.unknown },
   [EVENT.shellStarted]: { kind: EVENT_KIND.background },
   [EVENT.shellEnded]: { kind: EVENT_KIND.background },
+  [EVENT.synthetic]: { kind: EVENT_KIND.background },
+  [EVENT.inboxEnqueued]: { kind: EVENT_KIND.background },
 };
 
 const EVENT_META_MAP: ReadonlyMap<string, EventMeta> = new Map(
@@ -57,25 +68,24 @@ const EVENT_META_MAP: ReadonlyMap<string, EventMeta> = new Map(
 
 export const EVENT_TYPES: readonly EventType[] = Object.keys(EVENT_META) as EventType[];
 
-export const TERMINAL_EVENT_STATUS: ReadonlyMap<string, RunStatus> = new Map(
-  Object.entries(EVENT_META)
-    .filter(
-      (entry): entry is [string, Extract<EventMeta, { kind: "terminal" }>] =>
-        entry[1].kind === EVENT_KIND.terminal,
-    )
-    .map(([type, meta]) => [type, meta.status]),
-);
-
 export const EVENT_RETRY_BASE_MS = 500;
 export const EVENT_RETRY_MAX_MS = 30_000;
+/** Short grace period before transport activity proves a fresh stream is live. */
+const EVENT_CONNECT_GRACE_MS = 500;
 
 export interface EventLike {
   type?: string;
   created?: number;
   data?: {
     sessionID?: unknown;
+    parentID?: unknown;
     status?: { type?: unknown };
-    shell?: { id?: unknown; status?: unknown };
+    shell?: { id?: unknown; status?: unknown; command?: unknown };
+    item?: { type?: unknown; delivery?: unknown; payload?: unknown };
+    delivery?: unknown;
+    text?: unknown;
+    description?: unknown;
+    metadata?: unknown;
   };
 }
 
@@ -111,19 +121,51 @@ export interface EventDeps {
   background: BackgroundJobStore;
 }
 
+/**
+ * A terminal shell completion notice identifies the finished shell by
+ * structured metadata. Remove only a matching shell job; missing IDs,
+ * non-terminal states, and other synthetic sources are ignored.
+ */
+const recordShellCompletion = (
+  background: BackgroundJobStore,
+  sessionID: string,
+  metadata: unknown,
+  at: number,
+) => {
+  const record = asRecord(metadata);
+  if (!record || record.source !== SHELL_COMPLETION_SOURCE) return;
+  if (typeof record.state !== "string" || !SHELL_COMPLETION_STATES.has(record.state)) {
+    return;
+  }
+  const key =
+    normalizeBackgroundKey(record.shellID) ?? normalizeBackgroundKey(record.jobID);
+  if (!key) return;
+  background.recordShellEnded(sessionID, key, at);
+};
+
 export const handleEvent = async ({ live, background }: EventDeps, event: EventLike) => {
   const type = event?.type;
   const data = event?.data ?? {};
   const id = normalizeSessionID(data.sessionID);
   if (!id) return;
-  const meta = type ? EVENT_META_MAP.get(type) : undefined;
-  if (!meta) return;
   const eventAt =
     typeof event?.created === "number" &&
     Number.isFinite(event.created) &&
     event.created > 0
       ? event.created
       : Date.now();
+
+  if (type === EVENT.inboxEnqueued) {
+    const item = asRecord(data.item);
+    if (item?.type === "synthetic") {
+      const payload = asRecord(item.payload);
+      recordShellCompletion(background, id, payload?.metadata, eventAt);
+    }
+    return;
+  }
+
+  const meta = type ? EVENT_META_MAP.get(type) : undefined;
+  if (!meta) return;
 
   if (meta.kind === EVENT_KIND.deleted) {
     live.forget(id);
@@ -133,12 +175,22 @@ export const handleEvent = async ({ live, background }: EventDeps, event: EventL
 
   if (meta.kind === EVENT_KIND.background) {
     if (type === EVENT.shellStarted) {
-      background.recordShellStarted(id, data.shell?.id, eventAt);
+      background.recordShellStarted(
+        id,
+        data.shell?.id,
+        eventAt,
+        data.shell?.command,
+        Date.now(),
+      );
       return;
     }
     if (type === EVENT.shellEnded) {
-      if (data.shell?.status === "running") return;
+      if (data.shell?.status === SHELL_STATUS.running) return;
       background.recordShellEnded(id, data.shell?.id, eventAt);
+      return;
+    }
+    if (type === EVENT.synthetic) {
+      recordShellCompletion(background, id, data.metadata, eventAt);
       return;
     }
     return;
@@ -185,10 +237,9 @@ export interface EventStreamDeps {
 }
 
 /**
- * Start the event stream only after tool registration succeeded, so a setup
- * failure cannot leave a background subscriber behind. OpenCode's shared
+ * Start the event stream once setup has its live stores. OpenCode's shared
  * event stream does not reconnect after a failure, so recreate it here;
- * `onActivity` also covers keepalive frames.
+ * `onActivity` also covers keepalive frames. A reconnect clears live state.
  */
 export const startEventStream = ({
   event,
@@ -202,7 +253,12 @@ export const startEventStream = ({
   const subscribeBound = subscribe.bind(event);
   void (async () => {
     let attempt = 0;
+    let gap = false;
     while (!signal.aborted) {
+      if (gap) {
+        // A reconnect loses any in-flight transitions.
+        live.live.clear();
+      }
       let healthy = false;
       const connectedAt = Date.now();
       try {
@@ -212,22 +268,37 @@ export const startEventStream = ({
           onActivity: () => {
             // Ignore the initial server.connected frame; only transport
             // activity after a short grace period proves the stream is live.
-            if (Date.now() - connectedAt < EVENT_RETRY_BASE_MS) return;
+            if (Date.now() - connectedAt < EVENT_CONNECT_GRACE_MS) return;
             healthy = true;
             attempt = 0;
           },
         });
-        for await (const incoming of stream) {
+        const iterator = stream[Symbol.asyncIterator]();
+        // Lazy clients open the subscription on the first next(). Keep one
+        // pull in flight so the subscription stays pumped.
+        let pending = iterator.next();
+        for (;;) {
+          const result = await pending;
+          if (result.done) break;
+          // Keep the subscription pumped while the current event is handled.
+          pending = iterator.next();
+          const incoming = result.value;
           if (incoming.type === SERVER_CONNECTED_EVENT) continue;
           healthy = true;
           attempt = 0;
-          await handleEvent({ live, background }, incoming);
+          try {
+            await handleEvent({ live, background }, incoming);
+          } catch (error) {
+            console.error("subagent-tools: event handler failed", error);
+          }
         }
       } catch (error) {
-        if (signal.aborted) return;
-        console.error("subagent-tools: event stream stopped", error);
+        if (!signal.aborted) {
+          console.error("subagent-tools: event stream stopped", error);
+        }
       }
       if (signal.aborted) return;
+      gap = true;
       const delay = Math.min(EVENT_RETRY_MAX_MS, EVENT_RETRY_BASE_MS * 2 ** attempt);
       if (!healthy) attempt++;
       await sleep(delay, signal);

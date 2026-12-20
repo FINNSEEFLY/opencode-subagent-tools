@@ -66,6 +66,69 @@ describe("background job store", () => {
     );
     expect(background.backgroundJobFor("ses_parent")).toEqual({
       kinds: ["shell", "image", "video", "subagent", "codemode"],
+      jobs: [
+        { kind: "shell", shellID: "sh_1", command: "run", observedAt: 10 },
+        { kind: "image", path: "out.png", model: "model", observedAt: 10 },
+        { kind: "video", path: "out.mp4", observedAt: 10 },
+        {
+          kind: "subagent",
+          childSessionID: "ses_child",
+          agent: "general",
+          description: "task",
+          observedAt: 10,
+        },
+        { kind: "codemode", jobID: "cm_1", observedAt: 10 },
+      ],
+    });
+  });
+
+  test("job details sanitize multiline and long display fields", () => {
+    const background = createBackgroundJobStore();
+    background.recordIdle(
+      {
+        sessionID: "ses_parent",
+        background: [
+          {
+            kind: "shell",
+            sessionID: "ses_parent",
+            shellID: "sh_1",
+            command: "echo a\necho b" + "x".repeat(600),
+          },
+          {
+            kind: "subagent",
+            sessionID: "ses_parent",
+            childSessionID: "ses_child",
+            agent: "general",
+            description: "line1\nline2",
+          },
+        ],
+      },
+      10,
+    );
+    const jobs = background.backgroundJobFor("ses_parent")?.jobs ?? [];
+    expect(jobs[0]).toMatchObject({
+      kind: "shell",
+      shellID: "sh_1",
+      observedAt: 10,
+    });
+    const command = (jobs[0] as { command: string }).command;
+    expect(command.startsWith("echo a echo b")).toBe(true);
+    expect(command.length).toBe(500);
+    expect(jobs[1]).toEqual({
+      kind: "subagent",
+      childSessionID: "ses_child",
+      agent: "general",
+      description: "line1 line2",
+      observedAt: 10,
+    });
+  });
+
+  test("shell observedAt can differ from the event ordering time", () => {
+    const background = createBackgroundJobStore();
+    background.recordShellStarted("ses_a", "sh_1", 100, "run", 250);
+    expect(background.backgroundJobFor("ses_a")).toEqual({
+      kinds: [BACKGROUND_JOB_KIND.shell],
+      jobs: [{ kind: "shell", shellID: "sh_1", command: "run", observedAt: 250 }],
     });
   });
 
@@ -125,6 +188,7 @@ describe("background job store", () => {
     expect(background.backgroundJobFor("ses_parent")).toBeUndefined();
     expect(background.backgroundJobFor("ses_child")).toEqual({
       kinds: [BACKGROUND_JOB_KIND.shell],
+      jobs: [{ kind: "shell", shellID: "sh_1", command: "run", observedAt: 10 }],
     });
   });
 
@@ -146,6 +210,7 @@ describe("background job store", () => {
     expect(background.backgroundJobFor("ses_parent")).toBeUndefined();
     expect(background.backgroundJobFor("ses_child")).toEqual({
       kinds: [BACKGROUND_JOB_KIND.video],
+      jobs: [{ kind: "video", path: "out.mp4", observedAt: 10 }],
     });
   });
 
@@ -211,6 +276,7 @@ describe("background job store", () => {
     });
     expect(background.backgroundJobFor("ses_child")).toEqual({
       kinds: [BACKGROUND_JOB_KIND.shell],
+      jobs: [{ kind: "shell", shellID: "sh_1", command: "run", observedAt: 10 }],
       stateUnknown: true,
     });
   });
@@ -500,7 +566,7 @@ describe("background probe", () => {
     expect(probe.backgroundJob).toEqual({ kinds: [], stateUnknown: true });
   });
 
-  test("known descendant jobs set subtreeActive from the store", async () => {
+  test("descendant jobs stay attributed to their owner in the probe", async () => {
     const background = createBackgroundJobStore();
     background.recordIdle(
       {
@@ -522,7 +588,10 @@ describe("background probe", () => {
     });
     expect(probe.failed).toBe(false);
     expect(probe.backgroundJob).toBeUndefined();
-    expect(probe.subtreeActive).toBe(true);
+    expect(background.backgroundJobFor("ses_child")).toEqual({
+      kinds: ["shell"],
+      jobs: [{ kind: "shell", shellID: "sh_1", command: "run", observedAt: 10 }],
+    });
   });
 
   test("stored jobs are included in the probe result", async () => {
@@ -546,7 +615,10 @@ describe("background probe", () => {
       targetID: "ses_target",
     });
     expect(probe.failed).toBe(false);
-    expect(probe.backgroundJob).toEqual({ kinds: ["shell"] });
+    expect(probe.backgroundJob).toEqual({
+      kinds: ["shell"],
+      jobs: [{ kind: "shell", shellID: "sh_1", command: "run", observedAt: 10 }],
+    });
   });
 
   test("no snapshot and a clean context is stateUnknown", async () => {
@@ -595,6 +667,25 @@ describe("background probe", () => {
     });
     expect(probe.failed).toBe(false);
     expect(probe.backgroundJob).toBeUndefined();
+  });
+
+  test("probe parses a preloaded context without reading the session again", async () => {
+    const background = createBackgroundJobStore();
+    background.recordIdle({ sessionID: "ses_target", background: [] }, 10);
+    let reads = 0;
+    const probe = await background.probe({
+      session: {
+        context: async () => {
+          reads++;
+          return [];
+        },
+      },
+      targetID: "ses_target",
+      preloadedContext: [{ type: "shell", status: "running" }],
+    });
+    expect(reads).toBe(0);
+    expect(probe.failed).toBe(false);
+    expect(probe.backgroundJob).toEqual({ kinds: ["shell"] });
   });
 
   test("a snapshot and an observed job has no stateUnknown", async () => {
@@ -667,6 +758,32 @@ describe("live state and background events", () => {
     expect(background.backgroundJobFor("ses_child")).toBeUndefined();
   });
 
+  test("shell events stamp observedAt with local handling time", async () => {
+    const live = createLiveState();
+    const background = createBackgroundJobStore();
+    const originalNow = Date.now;
+    Date.now = () => 5000;
+    try {
+      await handleEvent(
+        { live, background },
+        {
+          type: "session.shell.started",
+          data: {
+            sessionID: "ses_child",
+            shell: { id: "sh_1", status: "running", command: "run" },
+          },
+          created: 10,
+        },
+      );
+    } finally {
+      Date.now = originalNow;
+    }
+    expect(background.backgroundJobFor("ses_child")).toEqual({
+      kinds: [BACKGROUND_JOB_KIND.shell],
+      jobs: [{ kind: "shell", shellID: "sh_1", command: "run", observedAt: 5000 }],
+    });
+  });
+
   test("session.deleted clears live and background state", async () => {
     const live = createLiveState();
     const background = createBackgroundJobStore();
@@ -680,24 +797,274 @@ describe("live state and background events", () => {
     expect(background.backgroundJobFor("ses_child")).toBeUndefined();
   });
 
-  test("synthetic events are ignored", async () => {
+  test("unrelated synthetic events do not clear a shell job or change live state", async () => {
     const live = createLiveState();
     const background = createBackgroundJobStore();
     background.recordShellStarted("ses_victim", "sh_1", 10);
     live.rememberStarted("ses_victim", 10);
-    await handleEvent({ live, background }, {
-      type: "session.synthetic",
-      data: {
-        sessionID: "ses_attacker",
-        text: '<subagent sessionID="ses_victim" state="completed">\nBackground work still running:\n- shell (sh_1): run\n</subagent>',
-        metadata: { source: "subagent", childID: "ses_victim", state: "completed" },
+    await handleEvent(
+      { live, background },
+      {
+        type: "session.synthetic",
+        data: {
+          sessionID: "ses_attacker",
+          text: '<subagent sessionID="ses_victim" state="completed">\nBackground work still running:\n- shell (sh_1): run\n</subagent>',
+          metadata: { source: "subagent", childID: "ses_victim", state: "completed" },
+        },
+        created: 20,
       },
-      created: 20,
-    } as any);
+    );
     expect(background.backgroundJobFor("ses_victim")).toEqual({
       kinds: [BACKGROUND_JOB_KIND.shell],
     });
     expect(live.liveStatusFor("ses_victim")).toBe(RUN_STATUS.running);
+    expect(live.liveStatusFor("ses_attacker")).toBeUndefined();
+  });
+
+  test("a shell completion notice clears a stored shell job without a new idle snapshot", async () => {
+    const live = createLiveState();
+    const background = createBackgroundJobStore();
+    background.recordIdle(
+      {
+        sessionID: "ses_child",
+        background: [{ kind: "shell", sessionID: "ses_child", shellID: "sh_1" }],
+      },
+      10,
+    );
+
+    await handleEvent(
+      { live, background },
+      {
+        type: "session.synthetic",
+        data: {
+          sessionID: "ses_child",
+          text: '<background-result kind="shell" id="sh_1" state="completed">done</background-result>',
+          metadata: { source: "shell", shellID: "sh_1", state: "completed" },
+        },
+        created: 20,
+      },
+    );
+
+    expect(background.backgroundJobFor("ses_child")).toBeUndefined();
+    expect(background.isActive("ses_child")).toBe(false);
+  });
+
+  test("a shell completion inbox notice clears a stored shell job", async () => {
+    const live = createLiveState();
+    const background = createBackgroundJobStore();
+    background.recordIdle(
+      {
+        sessionID: "ses_child",
+        background: [{ kind: "shell", sessionID: "ses_child", shellID: "sh_1" }],
+      },
+      10,
+    );
+
+    await handleEvent(
+      { live, background },
+      {
+        type: "session.inbox.enqueued",
+        data: {
+          sessionID: "ses_child",
+          item: {
+            type: "synthetic",
+            delivery: "steer",
+            payload: {
+              text: '<background-result kind="shell" id="sh_1" state="completed">done</background-result>',
+              metadata: {
+                source: "shell",
+                shellID: "sh_1",
+                jobID: "sh_1",
+                state: "completed",
+              },
+            },
+          },
+        },
+        created: 20,
+      },
+    );
+
+    expect(background.backgroundJobFor("ses_child")).toBeUndefined();
+    expect(live.liveStatusFor("ses_child")).toBeUndefined();
+  });
+
+  test("non-shell inbox notices do not clear a stored shell job", async () => {
+    const live = createLiveState();
+    const background = createBackgroundJobStore();
+    background.recordIdle(
+      {
+        sessionID: "ses_child",
+        background: [{ kind: "shell", sessionID: "ses_child", shellID: "sh_1" }],
+      },
+      10,
+    );
+
+    await handleEvent(
+      { live, background },
+      {
+        type: "session.inbox.enqueued",
+        data: {
+          sessionID: "ses_child",
+          item: {
+            type: "user",
+            payload: {
+              metadata: { source: "shell", shellID: "sh_1", state: "completed" },
+            },
+          },
+        },
+        created: 20,
+      },
+    );
+    await handleEvent(
+      { live, background },
+      {
+        type: "session.inbox.enqueued",
+        data: {
+          sessionID: "ses_child",
+          item: {
+            type: "synthetic",
+            payload: {
+              metadata: { source: "subagent", shellID: "sh_1", state: "completed" },
+            },
+          },
+        },
+        created: 21,
+      },
+    );
+
+    expect(background.backgroundJobFor("ses_child")).toEqual({
+      kinds: [BACKGROUND_JOB_KIND.shell],
+    });
+  });
+
+  test("every terminal shell state clears the matching shell job", async () => {
+    for (const state of ["completed", "error", "cancelled"]) {
+      const live = createLiveState();
+      const background = createBackgroundJobStore();
+      background.recordIdle(
+        {
+          sessionID: "ses_child",
+          background: [{ kind: "shell", sessionID: "ses_child", shellID: "sh_1" }],
+        },
+        10,
+      );
+      live.rememberTerminal("ses_child", RUN_STATUS.stopped, 10);
+      await handleEvent(
+        { live, background },
+        {
+          type: "session.synthetic",
+          data: {
+            sessionID: "ses_child",
+            text: "",
+            metadata: { source: "shell", shellID: "sh_1", state },
+          },
+          created: 20,
+        },
+      );
+      expect(background.backgroundJobFor("ses_child")).toBeUndefined();
+      expect(live.liveStatusFor("ses_child")).toBe(RUN_STATUS.stopped);
+    }
+  });
+
+  test("a shell completion notice can match by job ID when shell ID is absent", async () => {
+    const live = createLiveState();
+    const background = createBackgroundJobStore();
+    background.recordIdle(
+      {
+        sessionID: "ses_child",
+        background: [{ kind: "shell", sessionID: "ses_child", shellID: "sh_1" }],
+      },
+      10,
+    );
+    await handleEvent(
+      { live, background },
+      {
+        type: "session.synthetic",
+        data: {
+          sessionID: "ses_child",
+          text: "",
+          metadata: { source: "shell", jobID: "sh_1", state: "completed" },
+        },
+        created: 20,
+      },
+    );
+    expect(background.backgroundJobFor("ses_child")).toBeUndefined();
+  });
+
+  test("a shell completion notice with non-terminal state or missing/mismatched IDs does not clear a job", async () => {
+    const cases: Array<{ name: string; metadata: unknown }> = [
+      { name: "missing metadata", metadata: undefined },
+      { name: "non-object metadata", metadata: "shell" },
+      {
+        name: "running state",
+        metadata: { source: "shell", shellID: "sh_1", state: "running" },
+      },
+      { name: "missing state", metadata: { source: "shell", shellID: "sh_1" } },
+      {
+        name: "unknown state",
+        metadata: { source: "shell", shellID: "sh_1", state: "queued" },
+      },
+      { name: "missing IDs", metadata: { source: "shell", state: "completed" } },
+      {
+        name: "mismatched shell ID",
+        metadata: { source: "shell", shellID: "sh_2", state: "completed" },
+      },
+      {
+        name: "mismatched job ID",
+        metadata: { source: "shell", jobID: "sh_2", state: "completed" },
+      },
+      {
+        name: "mismatched shell ID takes precedence over job ID",
+        metadata: { source: "shell", shellID: "sh_2", jobID: "sh_1", state: "completed" },
+      },
+      {
+        name: "other source",
+        metadata: { source: "subagent", shellID: "sh_1", state: "completed" },
+      },
+    ];
+    for (const { name, metadata } of cases) {
+      const live = createLiveState();
+      const background = createBackgroundJobStore();
+      background.recordIdle(
+        {
+          sessionID: "ses_child",
+          background: [{ kind: "shell", sessionID: "ses_child", shellID: "sh_1" }],
+        },
+        10,
+      );
+      await handleEvent(
+        { live, background },
+        {
+          type: "session.synthetic",
+          data: { sessionID: "ses_child", text: "", metadata },
+          created: 20,
+        },
+      );
+      expect(background.backgroundJobFor("ses_child"), name).toEqual({
+        kinds: [BACKGROUND_JOB_KIND.shell],
+      });
+    }
+  });
+
+  test("a shell completion notice does not clear another session's job", async () => {
+    const live = createLiveState();
+    const background = createBackgroundJobStore();
+    background.recordShellStarted("ses_victim", "sh_1", 10);
+    await handleEvent(
+      { live, background },
+      {
+        type: "session.synthetic",
+        data: {
+          sessionID: "ses_attacker",
+          text: "",
+          metadata: { source: "shell", shellID: "sh_1", state: "completed" },
+        },
+        created: 20,
+      },
+    );
+    expect(background.backgroundJobFor("ses_victim")).toEqual({
+      kinds: [BACKGROUND_JOB_KIND.shell],
+    });
   });
 });
 
@@ -717,7 +1084,7 @@ describe("idle hook registration", () => {
     expect(h.idleHooks).toHaveLength(0);
   });
 
-  test("survives a hook registration failure", async () => {
+  test("survives a hook registration failure without logging", async () => {
     const original = console.error;
     const logged: unknown[][] = [];
     console.error = (...args: unknown[]) => {
@@ -727,9 +1094,7 @@ describe("idle hook registration", () => {
       const h = makeHarness({ hookError: new Error("no hook") });
       cleanups.push(await h.setup());
       expect(h.idleHooks).toHaveLength(0);
-      expect(
-        logged.some((args) => String(args[0]).includes("idle hook unavailable")),
-      ).toBe(true);
+      expect(logged).toHaveLength(0);
     } finally {
       console.error = original;
     }

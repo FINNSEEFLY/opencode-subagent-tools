@@ -12,9 +12,13 @@ export interface HarnessOptions {
   hookError?: Error;
   eventError?: Error;
   eventFailures?: number;
+  permissionRequests?: any[];
+  contextMessages?: any[] | ((input: any) => any);
 }
 
 export const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+
+const eventAt = (created?: number) => created ?? Date.now();
 
 export function makeHarness(input: HarnessOptions = {}) {
   const sessions = new Map<string, any>();
@@ -24,13 +28,31 @@ export function makeHarness(input: HarnessOptions = {}) {
   const calls = {
     prompt: [] as any[],
     synthetic: [] as any[],
-    interrupt: [] as any[],
     permission: [] as any[],
   };
   const sessionListCalls: any[] = [];
   const eventSubscribeCalls: any[] = [];
+  const permissionListCalls: any[] = [];
+  const modelListCalls: any[] = [];
   const idleHooks: Array<{ name: string; callback: (input: any) => any }> = [];
   const hookDisposeCalls: string[] = [];
+
+  let fakeNow: number | undefined;
+  let clockInstalled = false;
+  const originalNow = Date.now;
+  const restoreClock = () => {
+    if (clockInstalled) Date.now = originalNow;
+    clockInstalled = false;
+    fakeNow = undefined;
+  };
+  const setNow = (value: number) => {
+    fakeNow = value;
+    if (!clockInstalled) {
+      Date.now = () => fakeNow as number;
+      clockInstalled = true;
+      cleanups.push(async () => restoreClock());
+    }
+  };
 
   const queue: Event[] = [];
   const waiters: Array<(result: IteratorResult<Event>) => void> = [];
@@ -86,18 +108,11 @@ export function makeHarness(input: HarnessOptions = {}) {
         calls.synthetic.push(value);
         return { id: "inbox_synthetic" };
       },
-      context: async () => [],
-      interrupt: async (value: any) => {
-        calls.interrupt.push(value);
-        const current = sessions.get(value.sessionID);
-        if (current) {
-          sessions.set(value.sessionID, {
-            ...current,
-            outcome: "interrupted",
-            time: { ...current.time, idle: current.time.updated },
-          });
+      context: async (value: any) => {
+        if (typeof input.contextMessages === "function") {
+          return input.contextMessages(value);
         }
-        return { interrupted: true };
+        return input.contextMessages ?? [];
       },
       hook: async (name: string, callback: (input: any) => any) => {
         if (input.hookError) throw input.hookError;
@@ -113,9 +128,19 @@ export function makeHarness(input: HarnessOptions = {}) {
       assert: async (value: any) => {
         calls.permission.push(value);
       },
+      list: async (value: any, options?: any) => {
+        permissionListCalls.push({ input: value, options });
+        const requests = input.permissionRequests ?? [];
+        return requests.filter(
+          (request) => !value?.sessionID || request.sessionID === value.sessionID,
+        );
+      },
     },
     model: {
-      list: async () => ({ data: [] }),
+      list: async (value?: any, options?: any) => {
+        modelListCalls.push({ input: value, options });
+        return { data: [] };
+      },
       default: async () => undefined,
     },
     skill: {
@@ -172,19 +197,6 @@ export function makeHarness(input: HarnessOptions = {}) {
   if (input.noSessionHook) delete (ctx.session as any).hook;
 
   const emit = (event: Event) => {
-    if (event.type === "session.created") {
-      const data = event.data ?? {};
-      if (data.sessionID && !sessions.has(data.sessionID)) {
-        sequence++;
-        sessions.set(data.sessionID, {
-          id: data.sessionID,
-          parentID: data.parentID,
-          agent: data.agent,
-          title: data.title,
-          time: { created: sequence, updated: sequence },
-        });
-      }
-    }
     const waiter = waiters.shift();
     if (waiter) waiter({ done: false, value: event });
     else queue.push(event);
@@ -216,6 +228,59 @@ export function makeHarness(input: HarnessOptions = {}) {
       }
     }
   };
+
+  const deleteSession = (sessionID: string) => {
+    sessions.delete(sessionID);
+  };
+
+  const sessionDeleted = (sessionID: string, created?: number) => {
+    emit({
+      type: "session.deleted",
+      data: { sessionID },
+      created: eventAt(created),
+    });
+    deleteSession(sessionID);
+  };
+
+  const executionStarted = (sessionID: string, created?: number) =>
+    emit({
+      type: "session.execution.started",
+      data: { sessionID },
+      created: eventAt(created),
+    });
+
+  const executionSucceeded = (sessionID: string, created?: number) =>
+    emit({
+      type: "session.execution.succeeded",
+      data: { sessionID },
+      created: eventAt(created),
+    });
+
+  const executionFailed = (sessionID: string, created?: number) =>
+    emit({
+      type: "session.execution.failed",
+      data: { sessionID },
+      created: eventAt(created),
+    });
+
+  const executionInterrupted = (sessionID: string, created?: number) =>
+    emit({
+      type: "session.execution.interrupted",
+      data: { sessionID },
+      created: eventAt(created),
+    });
+
+  const inboxEnqueued = (
+    sessionID: string,
+    itemType: string,
+    created?: number,
+    payload?: Record<string, any>,
+  ) =>
+    emit({
+      type: "session.inbox.enqueued",
+      data: { sessionID, item: { type: itemType, ...(payload ? { payload } : {}) } },
+      created: eventAt(created),
+    });
 
   const synthetic = (
     sessionID: string,
@@ -272,15 +337,25 @@ export function makeHarness(input: HarnessOptions = {}) {
     calls,
     sessionListCalls,
     eventSubscribeCalls,
+    permissionListCalls,
+    modelListCalls,
     idleHooks,
     hookDisposeCalls,
     namespaces,
+    setNow,
     emit,
     tick,
     flush,
     setup,
     addSession,
     fireIdle,
+    deleteSession,
+    sessionDeleted,
+    executionStarted,
+    executionSucceeded,
+    executionFailed,
+    executionInterrupted,
+    inboxEnqueued,
     synthetic,
     shellStarted,
     shellEnded,

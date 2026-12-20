@@ -5,23 +5,29 @@ import {
   backgroundJobLabel,
   type BackgroundJobInfo,
 } from "../background";
-import { limitInteger, type Config } from "../config";
+import type { Config } from "../config";
 import { encodeCursor, isAfterCursor, readCursor } from "../cursor";
 import type { Discovery } from "../discovery";
 import { toolError } from "../errors";
 import { age, ageSeconds, compactNumber, formatCost } from "../format";
 import { MAX_PROMPT_PREVIEW_LENGTH } from "../session";
 import type { SessionRow } from "../session-row";
-import { RUN_STATUS, RUN_STATUSES, isRunStatus, type RunStatus } from "../status";
-import { clip, isUnsafeControlCode } from "../text";
+import { RUN_STATUSES, isRunStatus, type RunStatus } from "../status";
+import { clip, escapeText } from "../text";
 import { TOKEN_USAGE_SCHEMA, tokensUsed, type TokenUsage } from "../tokens";
-import { readOptionalSessionID, readToolInput } from "./input";
+import {
+  readBoundedInteger,
+  readOptionalBoolean,
+  readOptionalSessionID,
+  readToolInput,
+} from "./input";
 import { TOOL } from "./names";
 import { formatPropertyDescription, resolveToolOutputStrategy } from "./output";
 
 const RUN_STATUS_COLUMN_WIDTH = Math.max(...RUN_STATUSES.map((status) => status.length));
 const DISCOVERY_WARNING = "discovery was incomplete; some subagents may be missing.";
-const DISCOVERY_WARNING_TEXT = `\nWarning: ${DISCOVERY_WARNING}`;
+const warningTextFor = (warnings: readonly string[]): string =>
+  warnings.map((item) => `\nWarning: ${item}`).join("");
 
 export interface ListRowUsage {
   costUSD?: number;
@@ -222,14 +228,7 @@ const requestedStatuses = (
 const statusesLabel = (statuses: Set<RunStatus>): string =>
   statuses.size === RUN_STATUSES.length ? "all" : [...statuses].join(", ");
 
-const readOptionalBoolean = (
-  value: unknown,
-  field: string,
-): { value?: boolean; error?: string } => {
-  if (value === undefined) return {};
-  if (typeof value === "boolean") return { value };
-  return { error: `${field} must be a boolean; omit it to include all rows.` };
-};
+const OPTIONAL_BOOLEAN_DETAIL = "; omit it to include all rows";
 
 const filterDescription = (
   statuses: Set<RunStatus>,
@@ -245,18 +244,8 @@ const filterDescription = (
   return parts.length > 0 ? parts.join("; ") : "the current filters";
 };
 
-const escapeText = (value: string): string =>
-  Array.from(
-    value
-      .replace(/\\/g, "\\\\")
-      .replace(/"/g, '\\"')
-      .replace(/[\r\n\t]/g, " "),
-  )
-    .map((char) => (isUnsafeControlCode(char.codePointAt(0) ?? 0) ? "?" : char))
-    .join("");
-
 const rowText = (row: SessionRow): string => {
-  const usageMayLag = row.active || row.status === RUN_STATUS.unknown;
+  const usageMayLag = row.active;
   const title = clip(row.title, MAX_PROMPT_PREVIEW_LENGTH);
   const activity = row.active ? "active" : row.subtreeActive ? "subtree" : "";
   const background = row.backgroundJob
@@ -304,7 +293,7 @@ const rowOutput = (row: SessionRow): ListRowOutput => {
   if (row.activeDescendants) output.activeDescendants = true;
   if (row.backgroundJob) output.backgroundJob = row.backgroundJob;
   if (row.launchedAt > 0) output.ageSeconds = ageSeconds(row.launchedAt);
-  if (row.active || row.status === RUN_STATUS.unknown) {
+  if (row.active) {
     output.usageMayLag = true;
   }
   if (row.cost !== undefined || row.tokens) {
@@ -371,7 +360,7 @@ export const registerListTool = (
     name: TOOL.list,
     description:
       "List subagent sessions from the server's session tree, newest launch first, with observed status and activity. " +
-      "Defaults to the caller's subtree; pass parentID for any subtree. " +
+      "Defaults to the caller's subtree; pass parentID to read another subtree allowed by readPolicy. " +
       "`status` describes the last or current execution; use `active` and `subtreeActive` to find work that is still in progress. " +
       "By default all statuses are included; pass statuses, active, or subtreeActive to filter, and use limit/cursor to page through large sets. " +
       "Rows include status, activity, background jobs, age, cost, and cumulative token usage when available. " +
@@ -382,7 +371,7 @@ export const registerListTool = (
         parentID: {
           type: "string",
           description:
-            "Parent session ID. Defaults to the calling session; any parent is accepted.",
+            "Parent session ID. Defaults to the calling session; the target must be readable under readPolicy.",
         },
         statuses: {
           type: "array",
@@ -409,7 +398,7 @@ export const registerListTool = (
           type: "integer",
           minimum: 1,
           maximum: limits.maxListRows,
-          description: `Maximum rows to return. Defaults to ${limits.maxListRows}; values outside 1 to ${limits.maxListRows} are rejected.`,
+          description: `Maximum rows to return. Defaults to ${limits.maxListRows}; non-integer or out-of-range values are rejected.`,
         },
         cursor: {
           type: "string",
@@ -447,25 +436,34 @@ export const registerListTool = (
           `statuses must contain at least one status. Omit statuses to include all, or pass one or more of: ${RUN_STATUSES.join(", ")}.`,
         );
       }
-      const activeField = readOptionalBoolean(input?.active, "active");
+      const activeField = readOptionalBoolean(
+        input?.active,
+        "active",
+        OPTIONAL_BOOLEAN_DETAIL,
+      );
       if (activeField.error) return toolError(activeField.error);
       const subtreeActiveField = readOptionalBoolean(
         input?.subtreeActive,
         "subtreeActive",
+        OPTIONAL_BOOLEAN_DETAIL,
       );
       if (subtreeActiveField.error) return toolError(subtreeActiveField.error);
       const activeFilter = activeField.value;
       const subtreeActiveFilter = subtreeActiveField.value;
-      const limit = limitInteger(input?.limit, limits.maxListRows, 1, limits.maxListRows);
+      const limit = readBoundedInteger(
+        input?.limit,
+        limits.maxListRows,
+        1,
+        limits.maxListRows,
+        "limit",
+      );
 
-      if (requested && requested !== caller) {
-        const parent = await access.getSession(requested, context?.signal);
-        if (context?.signal?.aborted) {
-          return toolError("Aborted before the parent could be read.");
-        }
-        if (!parent.ok || !parent.info) {
-          return toolError(`Parent session ${requested} could not be read.`);
-        }
+      if (requested) {
+        await access.readTarget(requested, context);
+      } else {
+        // The caller is the root, so there is no target record to read, but
+        // `readPolicy: "none"` must still reject before discovery.
+        access.assertReadsEnabled();
       }
 
       const root = requested ?? caller;
@@ -498,7 +496,10 @@ export const registerListTool = (
       if (context?.signal?.aborted) {
         return toolError("Aborted during discovery.");
       }
-      const warning = found.complete ? "" : DISCOVERY_WARNING_TEXT;
+      const discoveryWarnings: readonly string[] = found.complete
+        ? []
+        : [DISCOVERY_WARNING];
+      const warningText = warningTextFor(discoveryWarnings);
       const allMatches = found.rows.filter(
         (row) =>
           statuses.has(row.status) &&
@@ -532,11 +533,9 @@ export const registerListTool = (
           remaining,
           remainingPages,
           counts: countStatuses(found.rows),
-          rows: page.map(rowOutput),
+          rows: page.map((row) => rowOutput(row)),
         };
-        if (!found.complete) {
-          output.warning = DISCOVERY_WARNING;
-        }
+        if (discoveryWarnings.length > 0) output.warning = discoveryWarnings.join(" ");
         if (nextCursor) output.cursor = nextCursor;
         return output;
       };
@@ -545,7 +544,7 @@ export const registerListTool = (
 
       if (found.rows.length === 0) {
         return respond(
-          `No subagents discovered for ${root}.` + warning,
+          `No subagents discovered for ${root}.` + warningText,
           outputFor([], 0, 0, 0, 0),
         );
       }
@@ -554,7 +553,7 @@ export const registerListTool = (
         const filters = filterDescription(statuses, activeFilter, subtreeActiveFilter);
         return respond(
           `${found.rows.length} known subagent(s) for ${root}, none match ${filters}.` +
-            warning,
+            warningText,
           outputFor([], 0, 0, 0, 0),
         );
       }
@@ -562,7 +561,7 @@ export const registerListTool = (
       if (afterCursor.length === 0) {
         return respond(
           `Cursor is past the end: ${found.rows.length} known subagent(s) for ${root}.` +
-            warning,
+            warningText,
           outputFor([], allMatches.length, 0, 0, 0),
         );
       }
@@ -593,7 +592,10 @@ export const registerListTool = (
           ? `\nNote: ${beforeCursor} matching row(s) are before this cursor window (previous pages or new children); re-run without a cursor to include new children.`
           : "";
       return respond(
-        shown.map(rowText).join("\n") + summary + beforeCursorNote + warning,
+        shown.map((row) => rowText(row)).join("\n") +
+          summary +
+          beforeCursorNote +
+          warningText,
         outputFor(
           shown,
           allMatches.length,

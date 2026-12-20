@@ -7,10 +7,9 @@ import type { Discovery } from "../discovery";
 import type { LiveStore } from "../live-state";
 import type { SendMessage } from "../messages";
 import type { Guard } from "../permissions";
-import { registerCancelDescendantsTool } from "./cancel-descendants";
-import { registerCancelTool } from "./cancel";
+import { registerActivityTool } from "./activity";
 import { registerListTool } from "./list";
-import { registerContextTool, registerQueueTool, registerSteerTool } from "./send";
+import { registerSendTool } from "./send";
 import { registerUsageTool } from "./usage";
 
 export interface ToolDeps {
@@ -23,19 +22,18 @@ export interface ToolDeps {
   sendMessage: SendMessage;
   session: Plugin.Context["session"];
   model: Plugin.Context["model"];
+  permission: Plugin.Context["permission"];
 }
 
 export const registerTools = (editor: ToolEditor, deps: ToolDeps) => {
   editor.namespace({
     name: deps.config.namespace,
-    description: "Inspect, stop, steer and feed context to subagent sessions.",
+    description:
+      "Inspect and message subagent sessions. Use send to steer, correct, or follow up with an already-launched subagent.",
   });
 
   registerListTool(editor, deps);
   registerUsageTool(editor, deps);
-  registerCancelTool(editor, deps);
-  registerCancelDescendantsTool(editor, deps);
-  registerSteerTool(editor, deps);
-  registerQueueTool(editor, deps);
-  registerContextTool(editor, deps);
+  registerActivityTool(editor, deps);
+  registerSendTool(editor, deps);
 };

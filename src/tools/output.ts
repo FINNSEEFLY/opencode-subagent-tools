@@ -75,11 +75,8 @@ export interface OutputStrategy {
 export const TOOL_FORMAT_DEFAULTS: Readonly<Record<ToolName, OutputFormat>> = {
   [TOOL.list]: OUTPUT_FORMAT.json,
   [TOOL.usage]: OUTPUT_FORMAT.json,
-  [TOOL.cancelDescendants]: OUTPUT_FORMAT.json,
-  [TOOL.cancel]: OUTPUT_FORMAT.text,
-  [TOOL.steer]: OUTPUT_FORMAT.text,
-  [TOOL.queue]: OUTPUT_FORMAT.text,
-  [TOOL.context]: OUTPUT_FORMAT.text,
+  [TOOL.activity]: OUTPUT_FORMAT.text,
+  [TOOL.send]: OUTPUT_FORMAT.text,
 };
 
 const TOOL_FORMAT_DEFAULT_MAP: ReadonlyMap<ToolName, OutputFormat> = new Map(

@@ -1,4 +1,5 @@
 import type { Plugin } from "@opencode/plugin";
+import { toolError } from "./errors";
 import {
   MAX_AGENT_NAME_LENGTH,
   MAX_PROMPT_PREVIEW_LENGTH,
@@ -34,7 +35,7 @@ export const createGuard = ({ permission, enabled }: GuardDeps) => {
     if (!enabled || targets.length === 0) return;
     const sessionID = context.sessionID;
     if (!sessionID) {
-      throw new Error(
+      return toolError(
         "Refusing: the calling session is unknown, so permissions cannot be checked.",
       );
     }

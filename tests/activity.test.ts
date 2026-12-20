@@ -78,7 +78,17 @@ describe("activity projection", () => {
     expect(row.status).toBe("finished");
     expect(row.active).toBe(true);
     expect(row.subtreeActive).toBe(true);
-    expect(row.backgroundJob).toEqual({ kinds: ["shell"] });
+    expect(row.backgroundJob).toEqual({
+      kinds: ["shell"],
+      jobs: [
+        {
+          kind: "shell",
+          shellID: "sh_1",
+          command: "run",
+          observedAt: expect.any(Number),
+        },
+      ],
+    });
     expect(row.usageMayLag).toBe(true);
     expect(listOf(result, "ses_child")).toContain("active");
     expect(listOf(result, "ses_child")).toContain("background=shell");
@@ -105,7 +115,10 @@ describe("activity projection", () => {
     expect(row.status).toBe("finished");
     expect(row.active).toBe(true);
     expect(row.subtreeActive).toBe(true);
-    expect(row.backgroundJob).toEqual({ kinds: ["video"] });
+    expect(row.backgroundJob).toEqual({
+      kinds: ["video"],
+      jobs: [{ kind: "video", path: "out.mp4", observedAt: expect.any(Number) }],
+    });
     expect(row.usageMayLag).toBe(true);
     expect(listOf(result, "ses_child")).toContain("active");
     expect(listOf(result, "ses_child")).toContain("background=video");
@@ -131,7 +144,10 @@ describe("activity projection", () => {
     expect(row.status).toBe("finished");
     expect(row.active).toBe(true);
     expect(row.subtreeActive).toBe(true);
-    expect(row.backgroundJob).toEqual({ kinds: ["codemode"] });
+    expect(row.backgroundJob).toEqual({
+      kinds: ["codemode"],
+      jobs: [{ kind: "codemode", jobID: "cm_1", observedAt: expect.any(Number) }],
+    });
     expect(row.usageMayLag).toBe(true);
     expect(listOf(result, "ses_child")).toContain("active");
     expect(listOf(result, "ses_child")).toContain("background=codemode");
@@ -148,7 +164,17 @@ describe("activity projection", () => {
       .get("list")
       .execute({ format: "json" }, { sessionID: "ses_parent" });
     expect(result.output.rows[0].active).toBe(true);
-    expect(result.output.rows[0].backgroundJob).toEqual({ kinds: ["shell"] });
+    expect(result.output.rows[0].backgroundJob).toEqual({
+      kinds: ["shell"],
+      jobs: [
+        {
+          kind: "shell",
+          shellID: "sh_1",
+          command: "run",
+          observedAt: expect.any(Number),
+        },
+      ],
+    });
 
     h.shellEnded("ses_child", "sh_1");
     await h.flush();
@@ -158,6 +184,57 @@ describe("activity projection", () => {
     expect(result.output.rows[0].active).toBe(false);
     expect(result.output.rows[0].backgroundJob).toBeUndefined();
     expect(result.output.rows[0].usageMayLag).toBeUndefined();
+  });
+
+  test("a shell completion inbox notice clears a background shell through the event stream", async () => {
+    const h = makeHarness();
+    h.sessions.set("ses_child", finished("ses_child", "ses_parent"));
+    cleanups.push(await h.setup());
+
+    await h.fireIdle("ses_child", [
+      {
+        kind: "shell",
+        sessionID: "ses_child",
+        shellID: "sh_1",
+        command: "run",
+      },
+    ]);
+
+    h.inboxEnqueued("ses_child", "synthetic", Date.now() + 1, {
+      text: '<background-result kind="shell" id="sh_1" state="completed">done</background-result>',
+      description: "run",
+      metadata: { source: "shell", shellID: "sh_1", jobID: "sh_1", state: "completed" },
+    });
+    await h.flush();
+
+    const list = await h.tools
+      .get("list")
+      .execute({ format: "json", active: false }, { sessionID: "ses_parent" });
+    expect(list.output.activeCount).toBe(0);
+    expect(list.output.rows).toHaveLength(1);
+    expect(list.output.rows[0].id).toBe("ses_child");
+    expect(list.output.rows[0].active).toBe(false);
+    expect(list.output.rows[0].backgroundJob).toBeUndefined();
+    expect(list.output.rows[0].usageMayLag).toBeUndefined();
+
+    const usage = await h.tools
+      .get("usage")
+      .execute({ sessionID: "ses_child", format: "json" }, { sessionID: "ses_parent" });
+    expect(usage.output.active).toBe(false);
+    expect(usage.output.backgroundJob).toBeUndefined();
+    expect(usage.output.usageMayLag).toBeUndefined();
+
+    const activity = await h.tools.get("activity").execute(
+      {
+        sessionID: "ses_child",
+        include: ["state", "background"],
+        format: "json",
+      },
+      { sessionID: "ses_parent" },
+    );
+    expect(activity.output.status).toBe("finished");
+    expect(activity.output.active).toBe(false);
+    expect(activity.output.backgroundJob).toBeUndefined();
   });
 
   test("a structured subagent job marks its owner active", async () => {
@@ -183,7 +260,18 @@ describe("activity projection", () => {
     expect(parent.status).toBe("finished");
     expect(parent.active).toBe(true);
     expect(parent.subtreeActive).toBe(true);
-    expect(parent.backgroundJob).toEqual({ kinds: ["subagent"] });
+    expect(parent.backgroundJob).toEqual({
+      kinds: ["subagent"],
+      jobs: [
+        {
+          kind: "subagent",
+          childSessionID: "ses_child",
+          agent: "general",
+          description: "task",
+          observedAt: expect.any(Number),
+        },
+      ],
+    });
     expect(listOf(result, "ses_parent")).toContain("background=subagent");
   });
 
@@ -213,7 +301,17 @@ describe("activity projection", () => {
       .execute({ sessionID: "ses_victim", format: "json" }, { sessionID: "ses_root" });
     expect(result.output.status).toBe("running");
     expect(result.output.active).toBe(true);
-    expect(result.output.backgroundJob).toEqual({ kinds: ["shell"] });
+    expect(result.output.backgroundJob).toEqual({
+      kinds: ["shell"],
+      jobs: [
+        {
+          kind: "shell",
+          shellID: "sh_victim",
+          command: "run",
+          observedAt: expect.any(Number),
+        },
+      ],
+    });
   });
 
   test("list separates own activity from subtree activity", async () => {
@@ -387,7 +485,17 @@ describe("usage activity", () => {
       .execute({ sessionID: "ses_child", format: "json" }, { sessionID: "ses_parent" });
     expect(result.output.status).toBe("finished");
     expect(result.output.active).toBe(true);
-    expect(result.output.backgroundJob).toEqual({ kinds: ["shell"] });
+    expect(result.output.backgroundJob).toEqual({
+      kinds: ["shell"],
+      jobs: [
+        {
+          kind: "shell",
+          shellID: "sh_1",
+          command: "run",
+          observedAt: expect.any(Number),
+        },
+      ],
+    });
     expect(result.output.usageMayLag).toBe(true);
     expect(result.content).toContain("usage may lag");
     expect(result.content).toContain("background=shell");

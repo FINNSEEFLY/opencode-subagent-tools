@@ -175,6 +175,7 @@ describe("usage", () => {
     const h = makeHarness({ options: { limits: { maxDiscoveryNodes: 1 } } });
     h.sessions.set("ses_parent", sessionInfo("ses_parent", "ses_root"));
     createChild(h, "ses_child", "ses_parent");
+    createChild(h, "ses_child_2", "ses_parent");
     cleanups.push(await h.setup());
 
     const result = await h.tools
@@ -251,7 +252,7 @@ describe("usage", () => {
           { sessionID: "ses_parent" },
           { sessionID: "ses_parent", signal: AbortSignal.abort() },
         ),
-    ).rejects.toThrow("Aborted before usage was read");
+    ).rejects.toThrow("Aborted before the target could be read");
   });
 
   test("self usage works without any session policy option", async () => {
@@ -312,8 +313,34 @@ describe("usage", () => {
     expect(result.output.tree.tokensUsed).toBe(392434);
   });
 
-  test("usage reads a foreign session because reads are unrestricted", async () => {
+  test("denies a foreign session under the default readPolicy", async () => {
     const h = makeHarness();
+    h.sessions.set("ses_parent", {
+      id: "ses_parent",
+      agent: "general",
+      title: "Root",
+      time: { created: 1, updated: 2 },
+    });
+    h.sessions.set("ses_other_parent", {
+      id: "ses_other_parent",
+      agent: "general",
+      title: "Other root",
+      time: { created: 1, updated: 2 },
+    });
+    createChild(h, "ses_foreign", "ses_other_parent");
+    cleanups.push(await h.setup());
+
+    await expect(
+      h.tools
+        .get("usage")
+        .execute({ sessionID: "ses_foreign" }, { sessionID: "ses_parent" }),
+    ).rejects.toThrow(
+      "Refusing: ses_foreign is outside the caller's read scope (readPolicy: descendants).",
+    );
+  });
+
+  test("readPolicy all allows usage of a foreign session", async () => {
+    const h = makeHarness({ options: { readPolicy: "all" } });
     h.sessions.set("ses_parent", {
       id: "ses_parent",
       agent: "general",
@@ -548,5 +575,133 @@ describe("usage", () => {
     expect(result.output.tree.tokens).toBeUndefined();
     expect(result.output.tree.tokensUsed).toBeUndefined();
     expect(result.content).toContain("used=unknown");
+  });
+
+  test("rejects non-boolean includeDescendants", async () => {
+    const h = makeHarness();
+    createChild(h, "ses_child", "ses_parent");
+    cleanups.push(await h.setup());
+
+    for (const includeDescendants of ["true", 1, null, {}]) {
+      await expect(
+        h.tools
+          .get("usage")
+          .execute(
+            { sessionID: "ses_child", includeDescendants },
+            { sessionID: "ses_parent" },
+          ),
+      ).rejects.toThrow("includeDescendants must be a boolean.");
+    }
+    expect(h.sessionListCalls).toHaveLength(0);
+  });
+
+  test("passes the tool signal to model.list", async () => {
+    const h = makeHarness();
+    h.sessions.set(
+      "ses_child",
+      sessionInfo("ses_child", "ses_parent", {
+        outcome: "succeeded",
+        time: { created: 1, updated: 2, idle: 2 },
+        model,
+      }),
+    );
+    cleanups.push(await h.setup());
+    const controller = new AbortController();
+
+    const result = await h.tools
+      .get("usage")
+      .execute(
+        { sessionID: "ses_child", format: "json" },
+        { sessionID: "ses_parent", signal: controller.signal },
+      );
+    expect(result.output.sessionID).toBe("ses_child");
+    expect(h.modelListCalls).toHaveLength(1);
+    expect(h.modelListCalls[0].options.signal).toBe(controller.signal);
+  });
+
+  test("does not call model.list after the signal aborts during the context read", async () => {
+    const h = makeHarness();
+    h.sessions.set(
+      "ses_child",
+      sessionInfo("ses_child", "ses_parent", {
+        outcome: "succeeded",
+        time: { created: 1, updated: 2, idle: 2 },
+        model,
+      }),
+    );
+    const controller = new AbortController();
+    h.ctx.session.context = async () => {
+      controller.abort();
+      return [];
+    };
+    cleanups.push(await h.setup());
+
+    await expect(
+      h.tools
+        .get("usage")
+        .execute(
+          { sessionID: "ses_child" },
+          { sessionID: "ses_parent", signal: controller.signal },
+        ),
+    ).rejects.toThrow("Aborted while reading usage.");
+    expect(h.modelListCalls).toHaveLength(0);
+  });
+
+  test("aborts a model catalog read", async () => {
+    const h = makeHarness();
+    h.sessions.set(
+      "ses_child",
+      sessionInfo("ses_child", "ses_parent", {
+        outcome: "succeeded",
+        time: { created: 1, updated: 2, idle: 2 },
+        model,
+      }),
+    );
+    const controller = new AbortController();
+    h.ctx.model.list = async (_input: any, options?: any) => {
+      expect(options?.signal).toBe(controller.signal);
+      controller.abort();
+      throw new Error("aborted");
+    };
+    cleanups.push(await h.setup());
+
+    await expect(
+      h.tools
+        .get("usage")
+        .execute(
+          { sessionID: "ses_child" },
+          { sessionID: "ses_parent", signal: controller.signal },
+        ),
+    ).rejects.toThrow("Aborted while reading usage.");
+  });
+
+  test("normalizes and escapes parentID in usage output", async () => {
+    const h = makeHarness();
+    const finished = {
+      outcome: "succeeded",
+      time: { created: 1, updated: 2, idle: 2 },
+    };
+    h.sessions.set("ses_self", sessionInfo("ses_self", 'ses_parent"x', finished));
+    h.sessions.set("ses_bad", sessionInfo("ses_bad", "ses parent\nX", finished));
+    cleanups.push(await h.setup());
+
+    const tool = h.tools.get("usage");
+    const text = await tool.execute(
+      { sessionID: "ses_self", format: "text" },
+      { sessionID: "ses_self" },
+    );
+    expect(text.content).toContain('parent=ses_parent\\"x');
+    const json = await tool.execute(
+      { sessionID: "ses_self", format: "json" },
+      { sessionID: "ses_self" },
+    );
+    expect(json.output.parentID).toBe('ses_parent"x');
+
+    const bad = await tool.execute(
+      { sessionID: "ses_bad", format: "json" },
+      { sessionID: "ses_bad" },
+    );
+    expect(bad.output.parentID).toBeUndefined();
+    expect(bad.content).not.toContain("parent=");
   });
 });

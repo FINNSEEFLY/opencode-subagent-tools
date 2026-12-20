@@ -1,6 +1,9 @@
 import type { Plugin } from "@opencode/plugin";
 import {
+  READ_POLICY,
   SESSION_CONTROL_POLICY,
+  isReadPolicy,
+  type ReadPolicy,
   type ResolvedLimits,
   type SessionControlPolicy,
 } from "./config";
@@ -26,6 +29,7 @@ export interface AccessDeps {
   session: Plugin.Context["session"];
   limits: Pick<ResolvedLimits, "maxDiscoveryDepth">;
   policy: SessionControlPolicy;
+  readPolicy: ReadPolicy;
   namespace: string;
 }
 
@@ -37,7 +41,18 @@ const PARENT_WALK = {
 
 type ParentWalk = (typeof PARENT_WALK)[keyof typeof PARENT_WALK];
 
-export const createAccess = ({ session, limits, policy, namespace }: AccessDeps) => {
+export const createAccess = ({
+  session,
+  limits,
+  policy,
+  readPolicy,
+  namespace,
+}: AccessDeps) => {
+  // An unknown runtime value is a configuration bug, not a wider scope.
+  const effectiveReadPolicy: ReadPolicy = isReadPolicy(readPolicy)
+    ? readPolicy
+    : READ_POLICY.descendants;
+
   const getSession = async (
     sessionID: string,
     signal?: AbortSignal,
@@ -204,32 +219,79 @@ export const createAccess = ({ session, limits, policy, namespace }: AccessDeps)
     return handler(target, caller, context);
   };
 
+  const abortedRead = (): never => toolError("Aborted before the target could be read.");
+
+  const refuseReadDisabled = (): never =>
+    toolError("Refusing: reading sessions is disabled by readPolicy: none.");
+
+  const refuseOutsideReadScope = (target: string): never =>
+    toolError(
+      `Refusing: ${target} is outside the caller's read scope (readPolicy: descendants).`,
+    );
+
+  const refuseUnverifiedRead = (target: string): never =>
+    toolError(
+      `Refusing: ${target} could not be verified through the server's session tree.`,
+    );
+
+  const refuseUnreadable = (target: string): never =>
+    toolError(`Refusing: ${target} could not be read from the server.`);
+
   /**
-   * Read-only resolution for `usage`. Reading is intentionally unrestricted by
-   * `sessionControlPolicy`: the caller may read any session, including itself.
+   * Fail-closed gate for read tools that resolve a root without reading it.
+   * `list` without `parentID` uses the caller as root, so no session read is
+   * needed, but `readPolicy: "none"` must still reject before discovery.
    */
-  const readUsageTarget = async (
+  const assertReadsEnabled = (): void => {
+    if (effectiveReadPolicy === READ_POLICY.none) refuseReadDisabled();
+  };
+
+  const readSession = async (
     target: string,
     context: ToolCtx,
-  ): Promise<SessionInfoLike | undefined> => {
-    if (context?.signal?.aborted) {
-      return toolError("Aborted before usage was read.");
-    }
-    const { info, ok } = await getSession(target, context.signal);
-    if (context?.signal?.aborted) {
-      return toolError("Aborted before usage was read.");
-    }
-    if (!ok || !info) {
-      return toolError(`Usage unavailable for ${target}: session could not be read.`);
-    }
+  ): Promise<SessionInfoLike> => {
+    const { info, ok } = await getSession(target, context?.signal);
+    if (context?.signal?.aborted) return abortedRead();
+    if (!ok || !info) return refuseUnreadable(target);
     return info;
+  };
+
+  /**
+   * Resolve a target for a read-only tool. `readPolicy` decides the scope and
+   * every failure is a `Tool.Error`: unverifiable ancestry never allows a read.
+   */
+  const readTarget = async (
+    target: string,
+    context: ToolCtx,
+  ): Promise<SessionInfoLike> => {
+    if (context?.signal?.aborted) return abortedRead();
+    assertReadsEnabled();
+
+    const caller = context?.sessionID;
+    if (caller && target === caller) {
+      return readSession(target, context);
+    }
+    if (effectiveReadPolicy === READ_POLICY.descendants) {
+      if (!caller) return refuseUnverifiedRead(target);
+      const result = await verifyDescendant(target, caller, context?.signal);
+      if (context?.signal?.aborted) return abortedRead();
+      if (result.ownership === OWNERSHIP.owned) {
+        return result.info ?? refuseUnreadable(target);
+      }
+      if (result.ownership === OWNERSHIP.foreign) {
+        return refuseOutsideReadScope(target);
+      }
+      return refuseUnverifiedRead(target);
+    }
+    return readSession(target, context);
   };
 
   return {
     getSession,
     verifyDescendant,
     authorize,
-    readTarget: readUsageTarget,
+    readTarget,
+    assertReadsEnabled,
   };
 };
 

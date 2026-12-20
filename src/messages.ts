@@ -32,11 +32,19 @@ export const SEND_KIND = {
 
 export type SendKind = (typeof SEND_KIND)[keyof typeof SEND_KIND];
 
-export const SEND_KINDS: readonly SendKind[] = Object.values(SEND_KIND);
-const SEND_KIND_SET: ReadonlySet<string> = new Set(SEND_KINDS);
+export const SEND_MODE = {
+  steer: "steer",
+  queue: "queue",
+  context: "context",
+} as const;
 
-export const isSendKind = (value: unknown): value is SendKind =>
-  typeof value === "string" && SEND_KIND_SET.has(value);
+export type SendMode = (typeof SEND_MODE)[keyof typeof SEND_MODE];
+
+export const SEND_MODES: readonly SendMode[] = Object.values(SEND_MODE);
+const SEND_MODE_SET: ReadonlySet<string> = new Set(SEND_MODES);
+
+export const isSendMode = (value: unknown): value is SendMode =>
+  typeof value === "string" && SEND_MODE_SET.has(value);
 
 export const CONTEXT_DELIVERY = "next-step" as const;
 
@@ -162,7 +170,7 @@ const createSendHandlers = (
 };
 
 /**
- * Shared admission path for `steer`, `queue`, and `context`.
+ * Shared admission path for every `send` mode.
  * `prompt` admits a user message; `synthetic` admits a context-only note.
  */
 export const createSendMessage = ({

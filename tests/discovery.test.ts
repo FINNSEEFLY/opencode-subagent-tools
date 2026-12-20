@@ -105,17 +105,22 @@ describe("discovery", () => {
     expect(h.sessionListCalls.some((call) => call.cursor === "page_2")).toBe(false);
   });
 
-  test("discovers grandchildren and cancel_descendants reaches them", async () => {
+  test("discovers grandchildren through the session tree", async () => {
     const h = makeHarness();
+    h.addSession("ses_parent", "ses_root");
     createChild(h, "ses_mid", "ses_parent");
     createChild(h, "ses_leaf", "ses_mid");
     cleanups.push(await h.setup());
 
-    await h.tools.get("cancel_descendants").execute({}, { sessionID: "ses_parent" });
-    expect(h.calls.interrupt.map((call) => call.sessionID).toSorted()).toEqual([
-      "ses_leaf",
-      "ses_mid",
-    ]);
+    const result = await h.tools.get("usage").execute(
+      { sessionID: "ses_parent", includeDescendants: true },
+      {
+        sessionID: "ses_parent",
+      },
+    );
+    expect(result.output.tree.sessions).toBe(3);
+    expect(result.output.tree.descendants).toBe(2);
+    expect(result.output.tree.discoveryComplete).toBe(true);
   });
 
   test("treats undefined, null, and malformed session.list pages as incomplete", async () => {
@@ -192,6 +197,35 @@ describe("discovery", () => {
     expect(result.content).toContain("discovery was incomplete");
   });
 
+  test("completes cleanly when discovery finds exactly maxDiscoveryNodes nodes", async () => {
+    const h = makeHarness({ options: { limits: { maxDiscoveryNodes: 2 } } });
+    createChild(h, "ses_first", "ses_parent");
+    createChild(h, "ses_second", "ses_parent");
+    cleanups.push(await h.setup());
+
+    const result = await h.tools
+      .get("list")
+      .execute({ format: "json" }, { sessionID: "ses_parent" });
+    expect(result.output.known).toBe(2);
+    expect(result.output.discoveryComplete).toBe(true);
+    expect(result.content).not.toContain("discovery was incomplete");
+  });
+
+  test("marks discovery incomplete when maxDiscoveryNodes is exceeded", async () => {
+    const h = makeHarness({ options: { limits: { maxDiscoveryNodes: 2 } } });
+    createChild(h, "ses_first", "ses_parent");
+    createChild(h, "ses_second", "ses_parent");
+    createChild(h, "ses_third", "ses_parent");
+    cleanups.push(await h.setup());
+
+    const result = await h.tools
+      .get("list")
+      .execute({ format: "json" }, { sessionID: "ses_parent" });
+    expect(result.output.known).toBe(2);
+    expect(result.output.discoveryComplete).toBe(false);
+    expect(result.content).toContain("discovery was incomplete");
+  });
+
   test("reports an abort that happens while session.list is in flight", async () => {
     const controller = new AbortController();
     const h = makeHarness({
@@ -213,43 +247,6 @@ describe("discovery", () => {
     ).rejects.toThrow("Aborted during discovery");
   });
 
-  test("cancel_descendants reports an abort during discovery instead of a clean no-op", async () => {
-    const controller = new AbortController();
-    const h = makeHarness({
-      sessionList: async () => {
-        controller.abort();
-        return {
-          data: [sessionInfo("ses_child", "ses_parent")],
-          cursor: {},
-        };
-      },
-    });
-    cleanups.push(await h.setup());
-
-    const result = await h.tools
-      .get("cancel_descendants")
-      .execute(
-        { format: "json" },
-        { sessionID: "ses_parent", signal: controller.signal },
-      );
-    expect(result.output.aborted).toBe(true);
-    expect(h.calls.interrupt).toHaveLength(0);
-  });
-
-  test("cancel_descendants warns when malformed discovery may hide running children", async () => {
-    const h = makeHarness({ sessionList: async () => undefined });
-    cleanups.push(await h.setup());
-
-    const result = await h.tools
-      .get("cancel_descendants")
-      .execute({ format: "json" }, { sessionID: "ses_parent" });
-    expect(result.output.aborted).toBe(false);
-    expect(result.output.warning).toContain(
-      "some running subagents may not have been stopped",
-    );
-    expect(h.calls.interrupt).toHaveLength(0);
-  });
-
   test("requires ctx.session.list", async () => {
     const h = makeHarness({ noSessionList: true });
     let error: unknown;
@@ -259,5 +256,7 @@ describe("discovery", () => {
       error = caught;
     }
     expect(String(error)).toContain("ctx.session.list");
+    expect(String(error)).toContain("README");
+    expect(String(error)).not.toContain("2.4.6");
   });
 });

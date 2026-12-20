@@ -1,6 +1,31 @@
 import { normalizeSessionID } from "./session";
 import { RUN_STATUS, type RunStatus } from "./status";
-import { isUnsafeControlCode } from "./text";
+import { isUnsafeControlCode, sanitizeDisplayText } from "./text";
+
+/** OpenCode tool names whose running call proves a background kind. */
+export const OPENCODE_TOOL_NAME = {
+  shell: "shell",
+  generateImage: "generate_image",
+  experimentalImageGenerate: "experimental_image_generate",
+  generateVideo: "generate_video",
+  subagent: "subagent",
+} as const;
+
+/** OpenCode shell lifecycle statuses. */
+export const SHELL_STATUS = {
+  running: "running",
+  exited: "exited",
+  timeout: "timeout",
+  killed: "killed",
+} as const;
+
+/** Metadata source and terminal states of OpenCode shell completion notices. */
+export const SHELL_COMPLETION_SOURCE = "shell";
+export const SHELL_COMPLETION_STATES: ReadonlySet<string> = new Set([
+  "completed",
+  "error",
+  "cancelled",
+]);
 
 interface BackgroundJobSpec {
   /** Extract a normalized job key from an idle item. */
@@ -12,20 +37,23 @@ interface BackgroundJobSpec {
 const BACKGROUND_JOB_SPECS = {
   shell: {
     key: (item) => normalizeBackgroundKey(item.shellID),
-    tools: ["shell"],
+    tools: [OPENCODE_TOOL_NAME.shell],
   },
   image: {
     key: (item) =>
       normalizeBackgroundKey(item.path) ?? normalizeBackgroundKey(item.model),
-    tools: ["generate_image", "experimental_image_generate"],
+    tools: [
+      OPENCODE_TOOL_NAME.generateImage,
+      OPENCODE_TOOL_NAME.experimentalImageGenerate,
+    ],
   },
   video: {
     key: (item) => normalizeBackgroundKey(item.path),
-    tools: ["generate_video"],
+    tools: [OPENCODE_TOOL_NAME.generateVideo],
   },
   subagent: {
     key: (item) => normalizeSessionID(item.childSessionID),
-    tools: ["subagent"],
+    tools: [OPENCODE_TOOL_NAME.subagent],
   },
   codemode: {
     key: (item) => normalizeBackgroundKey(item.jobID),
@@ -50,23 +78,9 @@ const isBackgroundJobKind = (value: unknown): value is BackgroundJobKind =>
 
 export interface BackgroundJobInfo {
   kinds: BackgroundJobKind[];
-  mayRemain?: boolean;
+  jobs?: BackgroundJobDetail[];
   stateUnknown?: boolean;
 }
-
-export const BACKGROUND_JOB_SCHEMA = {
-  type: "object",
-  properties: {
-    kinds: {
-      type: "array",
-      items: { type: "string", enum: [...BACKGROUND_JOB_KINDS] },
-    },
-    mayRemain: { type: "boolean" },
-    stateUnknown: { type: "boolean" },
-  },
-  required: ["kinds"],
-  additionalProperties: false,
-} as const;
 
 export const backgroundJobLabel = (job: BackgroundJobInfo): string => {
   const kinds = job.kinds.join(",");
@@ -100,9 +114,100 @@ export const normalizeBackgroundKey = (value: unknown): string | undefined => {
   return unsafe ? undefined : key;
 };
 
+const detailText = (value: unknown): string | undefined => {
+  const text = sanitizeDisplayText(value, MAX_BACKGROUND_KEY_LENGTH);
+  return text.length > 0 ? text : undefined;
+};
+
+type DetailFieldReader = (value: unknown) => string | undefined;
+
+/**
+ * Single source for background job detail fields: drives both the JSON schema
+ * and detail parsing so a new kind cannot drift between the two.
+ */
+const BACKGROUND_JOB_DETAIL_SPECS = {
+  shell: { shellID: normalizeBackgroundKey, command: detailText },
+  image: { path: detailText, model: detailText },
+  video: { path: detailText },
+  subagent: {
+    childSessionID: normalizeSessionID,
+    agent: detailText,
+    description: detailText,
+  },
+  codemode: { jobID: normalizeBackgroundKey },
+} as const satisfies Record<BackgroundJobKind, Record<string, DetailFieldReader>>;
+
+type BackgroundJobDetailFields<K extends BackgroundJobKind> = {
+  [Field in keyof (typeof BACKGROUND_JOB_DETAIL_SPECS)[K]]: string;
+};
+
+export type BackgroundJobDetail = {
+  [K in BackgroundJobKind]: {
+    kind: K;
+    observedAt?: number;
+  } & BackgroundJobDetailFields<K>;
+}[BackgroundJobKind];
+
+const buildDetail = (
+  kind: BackgroundJobKind,
+  item: Record<string, unknown>,
+): BackgroundJobDetail | undefined => {
+  const fields = BACKGROUND_JOB_DETAIL_SPECS[kind];
+  const values: Record<string, string> = {};
+  for (const [field, read] of Object.entries(fields) as Array<
+    [string, DetailFieldReader]
+  >) {
+    const value = read(item[field]);
+    if (!value) return undefined;
+    values[field] = value;
+  }
+  return { kind, ...values } as BackgroundJobDetail;
+};
+
+const detailKindSchema = (kind: BackgroundJobKind) => {
+  const fields = Object.keys(BACKGROUND_JOB_DETAIL_SPECS[kind]);
+  return {
+    type: "object",
+    properties: {
+      kind: { type: "string", enum: [kind] },
+      ...Object.fromEntries(fields.map((field) => [field, { type: "string" }])),
+      observedAt: { type: "number" },
+    },
+    required: ["kind", ...fields],
+    additionalProperties: false,
+  };
+};
+
+const BACKGROUND_JOB_DETAIL_SCHEMA = {
+  anyOf: BACKGROUND_JOB_KINDS.map(detailKindSchema),
+} as const;
+
+export const BACKGROUND_JOB_SCHEMA = {
+  type: "object",
+  properties: {
+    kinds: {
+      type: "array",
+      items: { type: "string", enum: [...BACKGROUND_JOB_KINDS] },
+    },
+    jobs: {
+      type: "array",
+      items: BACKGROUND_JOB_DETAIL_SCHEMA,
+    },
+    stateUnknown: { type: "boolean" },
+  },
+  required: ["kinds"],
+  additionalProperties: false,
+} as const;
+
+interface JobEntry {
+  at: number;
+  observedAt: number;
+  detail?: BackgroundJobDetail;
+}
+
 interface BackgroundState {
   /** Jobs grouped by kind, then keyed by their normalized ID or path. */
-  jobs: Map<BackgroundJobKind, Map<string, number>>;
+  jobs: Map<BackgroundJobKind, Map<string, JobEntry>>;
   /** Last idle snapshot applied for this session, trusted or not. */
   snapshotAt: number;
   /** Whether an idle snapshot has ever been authoritative for this session. */
@@ -124,15 +229,15 @@ const createState = (): BackgroundState => ({
 const stateJobMap = (
   state: BackgroundState,
   kind: BackgroundJobKind,
-): Map<string, number> => {
+): Map<string, JobEntry> => {
   const existing = state.jobs.get(kind);
   if (existing) return existing;
-  const map = new Map<string, number>();
+  const map = new Map<string, JobEntry>();
   state.jobs.set(kind, map);
   return map;
 };
 
-const trimMap = (map: Map<string, number>, limit: number) => {
+const trimMap = <K, V>(map: Map<K, V>, limit: number) => {
   while (map.size > limit) {
     const oldest = map.keys().next().value;
     if (oldest === undefined) break;
@@ -150,8 +255,8 @@ const trimSet = (set: Set<string>, limit: number) => {
 
 const clearAtOrBefore = (state: BackgroundState, at: number) => {
   for (const map of state.jobs.values()) {
-    for (const [key, startedAt] of map) {
-      if (startedAt <= at) map.delete(key);
+    for (const [key, entry] of map) {
+      if (entry.at <= at) map.delete(key);
     }
   }
   if (state.unknownAt > 0 && state.unknownAt <= at) state.unknownAt = 0;
@@ -162,12 +267,19 @@ const addJob = (
   kind: BackgroundJobKind,
   key: string,
   at: number,
+  detail?: BackgroundJobDetail,
+  observedAt = at,
 ) => {
   const map = stateJobMap(state, kind);
   const existing = map.get(key);
-  if (existing !== undefined && existing > at) return;
+  if (existing !== undefined && existing.at > at) return;
+  const mergedDetail = detail ?? existing?.detail;
   map.delete(key);
-  map.set(key, at);
+  map.set(key, {
+    at,
+    observedAt,
+    ...(mergedDetail ? { detail: mergedDetail } : {}),
+  });
   trimMap(map, MAX_BACKGROUND_JOBS_PER_KIND);
 };
 
@@ -179,7 +291,7 @@ const removeJob = (
 ) => {
   const map = stateJobMap(state, kind);
   const existing = map.get(key);
-  if (existing === undefined || at < existing) return;
+  if (existing === undefined || at < existing.at) return;
   map.delete(key);
 };
 
@@ -191,6 +303,7 @@ interface ParsedIdleItem {
   kind: BackgroundJobKind;
   key: string;
   owner: string;
+  detail?: BackgroundJobDetail;
 }
 
 type IdleItemParse = { ok: true; item: ParsedIdleItem } | { ok: false; owner?: string };
@@ -207,7 +320,12 @@ const parseIdleItem = (value: unknown): IdleItemParse => {
   if (!owner) return { ok: false };
 
   const key = BACKGROUND_JOB_SPECS[item.kind].key(item);
-  return key ? { ok: true, item: { kind: item.kind, key, owner } } : { ok: false, owner };
+  if (!key) return { ok: false, owner };
+  const detail = buildDetail(item.kind, item);
+  return {
+    ok: true,
+    item: { kind: item.kind, key, owner, ...(detail ? { detail } : {}) },
+  };
 };
 
 export interface BackgroundContextSession {
@@ -221,11 +339,16 @@ export interface BackgroundProbeInput {
   session: BackgroundContextSession;
   targetID: string;
   signal?: AbortSignal;
+  /**
+   * Raw context result already read by the caller. When present, the probe
+   * parses this value instead of calling `session.context` again. An explicit
+   * `undefined` value means the caller's read failed; it is not retried.
+   */
+  preloadedContext?: unknown;
 }
 
 export interface BackgroundProbeResult {
   backgroundJob?: BackgroundJobInfo;
-  subtreeActive: boolean;
   failed: boolean;
 }
 
@@ -246,24 +369,27 @@ interface ContextRead {
   failed: boolean;
 }
 
+const parseContext = (result: unknown): ContextRead => {
+  if (!Array.isArray(result)) return { messages: [], failed: true };
+  const messages: ProbeMessage[] = [];
+  let failed = false;
+  for (const item of result) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      failed = true;
+      continue;
+    }
+    messages.push(item as ProbeMessage);
+  }
+  return { messages, failed };
+};
+
 const readContext = async (
   session: BackgroundContextSession,
   sessionID: string,
   signal?: AbortSignal,
 ): Promise<ContextRead> => {
   try {
-    const result = await session.context({ sessionID }, { signal });
-    if (!Array.isArray(result)) return { messages: [], failed: true };
-    const messages: ProbeMessage[] = [];
-    let failed = false;
-    for (const item of result) {
-      if (!item || typeof item !== "object" || Array.isArray(item)) {
-        failed = true;
-        continue;
-      }
-      messages.push(item as ProbeMessage);
-    }
-    return { messages, failed };
+    return parseContext(await session.context({ sessionID }, { signal }));
   } catch {
     return { messages: [], failed: true };
   }
@@ -281,14 +407,14 @@ const scanTargetMessages = (
   kinds: Set<BackgroundJobKind>,
 ) => {
   for (const message of messages) {
-    if (message.type === "shell" && message.status === "running") {
+    if (message.type === "shell" && message.status === SHELL_STATUS.running) {
       kinds.add(BACKGROUND_JOB_KIND.shell);
     }
     if (message.type !== "assistant" || !Array.isArray(message.content)) continue;
     for (const raw of message.content) {
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
       const part = raw as ProbeToolPart;
-      if (part.type !== "tool" || part.state?.status !== "running") continue;
+      if (part.type !== "tool" || part.state?.status !== SHELL_STATUS.running) continue;
       const kind =
         typeof part.name === "string" ? RUNNING_TOOL_KIND.get(part.name) : undefined;
       if (kind) kinds.add(kind);
@@ -329,15 +455,26 @@ export const createBackgroundJobStore = () => {
     trimMap(deletedAt, MAX_BACKGROUND_SESSIONS);
   };
 
-  const recordShellStarted = (sessionID: string, shellID: unknown, at: number) => {
+  const recordShellStarted = (
+    sessionID: string,
+    shellID: unknown,
+    at: number,
+    command?: unknown,
+    observedAt = at,
+  ) => {
     const id = normalizeSessionID(sessionID);
     const key = normalizeBackgroundKey(shellID);
     if (!id || !key || isDeletedAtOrAfter(id, at)) return;
     const state = stateFor(id);
     if (at < state.snapshotAt) return;
-    addJob(state, BACKGROUND_JOB_KIND.shell, key, at);
+    const normalizedCommand = detailText(command);
+    const detail: BackgroundJobDetail | undefined = normalizedCommand
+      ? { kind: "shell", shellID: key, command: normalizedCommand }
+      : undefined;
+    addJob(state, BACKGROUND_JOB_KIND.shell, key, at, detail, observedAt);
   };
 
+  /** Remove a shell job for a shell end event or a terminal completion notice. */
   const recordShellEnded = (sessionID: string, shellID: unknown, at: number) => {
     const id = normalizeSessionID(sessionID);
     const key = normalizeBackgroundKey(shellID);
@@ -351,7 +488,8 @@ export const createBackgroundJobStore = () => {
    * Apply an `experimental.idle` snapshot. The hook lists work owned by the
    * idle session and its descendants; items are stored under their owner so a
    * descendant's job never makes the idle parent active. Code Mode scripts are
-   * reported only through this hook; shell events do not cover them.
+   * reported only through this hook; shell events do not cover them. Terminal
+   * shell completion notices clear shell jobs without waiting for a snapshot.
    *
    * The snapshot is authoritative only when every item can be parsed. An item
    * with a known owner preserves that owner's jobs and marks its state unknown;
@@ -415,7 +553,9 @@ export const createBackgroundJobStore = () => {
         if (deletedAt.has(owner) || isDeletedAtOrAfter(owner, at)) continue;
         const state = stateFor(owner);
         if (at < state.snapshotAt) continue;
-        for (const item of items) addJob(state, item.kind, item.key, at);
+        for (const item of items) {
+          addJob(state, item.kind, item.key, at, item.detail, at);
+        }
       }
       const nextOwners = new Set<string>([
         ...parentState.snapshotOwners,
@@ -454,7 +594,9 @@ export const createBackgroundJobStore = () => {
         state.hasAuthoritativeSnapshot = true;
       }
       state.snapshotAt = at;
-      for (const item of items) addJob(state, item.kind, item.key, at);
+      for (const item of items) {
+        addJob(state, item.kind, item.key, at, item.detail, at);
+      }
       if (!trusted) markUnknown(state, at);
     };
 
@@ -492,8 +634,21 @@ export const createBackgroundJobStore = () => {
     );
     const stateUnknown = state.unknownAt > 0;
     if (kinds.length === 0 && !stateUnknown) return undefined;
+    const jobs: BackgroundJobDetail[] = [];
+    for (const kind of kinds) {
+      const map = state.jobs.get(kind);
+      if (!map) continue;
+      for (const entry of map.values()) {
+        if (!entry.detail) continue;
+        jobs.push({
+          ...entry.detail,
+          observedAt: entry.observedAt,
+        } as BackgroundJobDetail);
+      }
+    }
     return {
       kinds: [...kinds],
+      ...(jobs.length > 0 ? { jobs } : {}),
       ...(stateUnknown ? { stateUnknown: true } : {}),
     };
   };
@@ -512,13 +667,11 @@ export const createBackgroundJobStore = () => {
    * are not visible here, so they rely on the idle hook. A missing snapshot, or a
    * failed or malformed read, is unknown, never idle.
    */
-  const probe = async ({
-    session,
-    targetID,
-    signal,
-  }: BackgroundProbeInput): Promise<BackgroundProbeResult> => {
+  const probe = async (input: BackgroundProbeInput): Promise<BackgroundProbeResult> => {
+    const { session, targetID, signal, preloadedContext } = input;
+    const hasPreloadedContext = "preloadedContext" in input;
     const target = normalizeSessionID(targetID);
-    if (!target) return { subtreeActive: false, failed: true };
+    if (!target) return { failed: true };
 
     const kinds = new Set<BackgroundJobKind>();
     // Without an authoritative idle snapshot, a clean context is not proof
@@ -530,34 +683,25 @@ export const createBackgroundJobStore = () => {
       for (const kind of stored.kinds) kinds.add(kind);
       if (stored.stateUnknown) failed = true;
     }
+    const storedJobs = stored?.jobs ?? [];
 
-    const own = await readContext(session, target, signal);
+    const own = hasPreloadedContext
+      ? parseContext(preloadedContext)
+      : await readContext(session, target, signal);
     if (own.failed) failed = true;
     scanTargetMessages(own.messages, kinds);
 
-    // The idle snapshot names descendant owners, so known descendant jobs are
-    // structured evidence that the target's subtree is still active.
-    let subtreeActive = false;
-    const state = states.get(target);
-    if (state) {
-      for (const owner of state.snapshotOwners) {
-        if (owner === target) continue;
-        if (backgroundJobFor(owner) !== undefined) {
-          subtreeActive = true;
-          break;
-        }
-      }
-    }
-
     const observed = BACKGROUND_JOB_KINDS.filter((kind) => kinds.has(kind));
+    const jobs = storedJobs.filter((job) => observed.includes(job.kind));
     const backgroundJob =
       observed.length > 0 || failed
         ? {
             kinds: [...observed],
+            ...(jobs.length > 0 ? { jobs } : {}),
             ...(failed ? { stateUnknown: true } : {}),
           }
         : undefined;
-    return { backgroundJob, subtreeActive, failed };
+    return { backgroundJob, failed };
   };
 
   return {
@@ -585,7 +729,8 @@ type IdleHook = (
 
 /**
  * Register the experimental idle hook when the build exposes it. The hook is
- * optional: shell events still provide partial coverage.
+ * optional: shell events and terminal shell completion notices still provide
+ * partial coverage.
  */
 export const registerIdleHook = async (
   session: unknown,
@@ -605,8 +750,8 @@ export const registerIdleHook = async (
         }
       },
     );
-  } catch (error) {
-    console.error("subagent-tools: idle hook unavailable", error);
+  } catch {
+    // The experimental idle hook is optional; shell events still work without it.
     return undefined;
   }
 };

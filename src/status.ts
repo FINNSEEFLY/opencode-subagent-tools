@@ -27,19 +27,17 @@ export const isRunStatus = (value: string): value is RunStatus =>
 export interface RunStatusMeta {
   /** The run is over; no further step is expected without a resume. */
   terminal: boolean;
-  /** Persisted usage may lag because the session is active or unresolved. */
-  usageMayLag: boolean;
   /** Safe to treat a message with `resume: false` as pending. */
   idle: boolean;
 }
 
 export const RUN_STATUS_META: Readonly<Record<RunStatus, RunStatusMeta>> = {
-  [RUN_STATUS.running]: { terminal: false, usageMayLag: true, idle: false },
-  [RUN_STATUS.stopped]: { terminal: true, usageMayLag: false, idle: true },
-  [RUN_STATUS.failed]: { terminal: true, usageMayLag: false, idle: true },
-  [RUN_STATUS.finished]: { terminal: true, usageMayLag: false, idle: true },
+  [RUN_STATUS.running]: { terminal: false, idle: false },
+  [RUN_STATUS.stopped]: { terminal: true, idle: true },
+  [RUN_STATUS.failed]: { terminal: true, idle: true },
+  [RUN_STATUS.finished]: { terminal: true, idle: true },
   // `unknown` may still be running, so it is neither terminal nor idle.
-  [RUN_STATUS.unknown]: { terminal: false, usageMayLag: true, idle: false },
+  [RUN_STATUS.unknown]: { terminal: false, idle: false },
 };
 
 const RUN_STATUS_META_MAP: ReadonlyMap<RunStatus, RunStatusMeta> = new Map(
@@ -48,9 +46,6 @@ const RUN_STATUS_META_MAP: ReadonlyMap<RunStatus, RunStatusMeta> = new Map(
 
 export const runStatusMeta = (status: RunStatus): RunStatusMeta =>
   RUN_STATUS_META_MAP.get(status) ?? RUN_STATUS_META[RUN_STATUS.unknown];
-
-export const runStatusUsageMayLag = (status: RunStatus): boolean =>
-  runStatusMeta(status).usageMayLag;
 
 export const runStatusIsIdle = (status: RunStatus | undefined): boolean =>
   status !== undefined && runStatusMeta(status).idle;

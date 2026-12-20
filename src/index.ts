@@ -1,34 +1,31 @@
 /**
  * subagent-tools — discovery-first control for OpenCode subagents.
  *
- * OpenCode exposes `session.list`, `session.get`, `session.interrupt`, and
- * `session.prompt { delivery: "steer" }` to plugins. This plugin adds the
- * model-facing surface:
+ * OpenCode exposes `session.list`, `session.get`, `session.context`,
+ * and `session.prompt { delivery: "steer" }` to plugins.
+ * This plugin adds the model-facing surface:
  *
  *   subagent_list          what is (or was) running, with observed state
  *   subagent_usage         cost, cumulative tokens, and current context footprint
- *   subagent_cancel        stop one session by its session ID
- *   subagent_cancel_descendants stop running descendants in the caller's subtree
- *   subagent_steer         add a turn-level instruction to a running child
- *   subagent_queue         add a follow-up turn after the current run settles
- *   subagent_context       inject context into a child without requesting a turn
+ *   subagent_activity      a bounded, section-selected snapshot of one session
+ *   subagent_send          steer, queue, or inject context into a child
  *
- * Discovery is authoritative: every `list`/`cancel_descendants` walks the server's
- * session tree with `ctx.session.list`. A small in-memory live map, fed by
- * `session.status`, `session.execution.*`, `session.idle` and `session.deleted`
- * events, adds freshness for the current process. Nothing is persisted: after a restart the server's session
- * records are the source of truth.
+ * Discovery is authoritative: every `list` walks the server's session tree with
+ * `ctx.session.list`. A small in-memory live map, fed by `session.status`,
+ * `session.execution.*`, `session.idle`, and `session.deleted` events, adds
+ * freshness for the current process. Live state is not persisted. After a
+ * restart, the server's session records are the source of truth.
  *
- * Single-target mutations follow `sessionControlPolicy`: the caller's subtree
- * by default, any session except ancestors, or any session except the caller.
- * `cancel_descendants` always stays inside the caller's subtree; read-only tools are
- * intentionally unrestricted.
+ * Each mutation target follows `sessionControlPolicy`: the caller's subtree by
+ * default, any session except ancestors, or any session except the caller. Read
+ * tools follow `readPolicy`: the caller's subtree by default, any readable
+ * session, or no reads at all.
  *
  * Approval: `enforcePermissions` defaults to true, so every mutation is routed
- * through `ctx.permission.assert` with the action `subagent.control`.
- * `cancel_descendants` checks the whole batch in one permission request.
+ * through `ctx.permission.assert` with the action `subagent.control`. `activity`
+ * is read-only and never asserts permissions.
  *
- * Requires OpenCode 2.3.0+.
+ * Requires a supported OpenCode V2 release with `ctx.session.list`; see the README.
  */
 
 import { Plugin } from "@opencode/plugin";
@@ -63,6 +60,7 @@ export default Plugin.define({
       session: ctx.session,
       limits: config.limits,
       policy: config.sessionControlPolicy,
+      readPolicy: config.readPolicy,
       namespace: config.namespace,
     });
     const background = createBackgroundJobStore();
@@ -84,37 +82,53 @@ export default Plugin.define({
       background,
     });
 
-    const toolsRegistration = await ctx.tool.transform((editor) => {
-      registerTools(editor, {
-        config,
-        access,
-        discovery,
-        live,
-        background,
-        guard,
-        sendMessage,
-        session: ctx.session,
-        model: ctx.model,
-      });
-    });
+    const eventApi = ctx.event as unknown as EventApi | undefined;
 
-    const skillRegistration = config.registerSkill
-      ? await registerSkill(ctx.skill)
-      : undefined;
-
-    // The idle hook is experimental and optional. Register it only after the
-    // tools and skill succeeded, so a setup failure cannot leave it behind.
-    const idleHook = await registerIdleHook(ctx.session, background);
-
-    // Start the event stream only after tool registration succeeded, so a setup
-    // failure cannot leave a background subscriber behind.
+    // Subscribe before the tools are registered so events that race setup are
+    // visible to them.
     const eventsAbort = new AbortController();
     startEventStream({
-      event: ctx.event as unknown as EventApi | undefined,
+      event: eventApi,
       live,
       background,
       signal: eventsAbort.signal,
     });
+
+    let toolsRegistration: { dispose: () => Promise<void> } | undefined;
+    try {
+      toolsRegistration = await ctx.tool.transform((editor) => {
+        registerTools(editor, {
+          config,
+          access,
+          discovery,
+          live,
+          background,
+          guard,
+          sendMessage,
+          session: ctx.session,
+          model: ctx.model,
+          permission: ctx.permission,
+        });
+      });
+    } catch (error) {
+      eventsAbort.abort();
+      throw error;
+    }
+
+    let skillRegistration: { dispose: () => Promise<void> } | undefined;
+    try {
+      skillRegistration = config.registerSkill
+        ? await registerSkill(ctx.skill)
+        : undefined;
+    } catch (error) {
+      eventsAbort.abort();
+      await toolsRegistration.dispose().catch(() => undefined);
+      throw error;
+    }
+
+    // The idle hook is experimental and optional. Register it only after the
+    // tools and skill succeeded, so a setup failure cannot leave it behind.
+    const idleHook = await registerIdleHook(ctx.session, background);
 
     // Stop the event stream when the plugin unloads or its config reloads.
     return async () => {

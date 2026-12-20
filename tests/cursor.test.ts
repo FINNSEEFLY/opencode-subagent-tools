@@ -23,7 +23,15 @@ describe("cursor", () => {
 
   test("rejects a cursor for another tool, root, or filter", () => {
     const cursor = encodeCursor(row, scope);
-    expect(readCursor(cursor, { ...scope, tool: TOOL.cancelDescendants })).toEqual({
+    const otherTool = payload({
+      v: CURSOR_VERSION,
+      tool: "send",
+      root: "ses_parent",
+      filter: "running",
+      launchedAt: 10,
+      id: "ses_child",
+    });
+    expect(readCursor(otherTool, scope)).toEqual({
       error: expect.stringContaining("Invalid cursor"),
     });
     expect(readCursor(cursor, { ...scope, root: "ses_other" })).toEqual({

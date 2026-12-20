@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { EVENT, EVENT_META, EVENT_TYPES, TERMINAL_EVENT_STATUS } from "../src/events";
+import { EVENT, EVENT_META, EVENT_TYPES } from "../src/events";
 
 describe("event registry", () => {
   test("covers every subscribed event", () => {
@@ -9,19 +9,33 @@ describe("event registry", () => {
     }
   });
 
-  test("derives terminal statuses from the registry", () => {
-    expect(TERMINAL_EVENT_STATUS.get(EVENT.executionSucceeded)).toBe("finished");
-    expect(TERMINAL_EVENT_STATUS.get(EVENT.executionFailed)).toBe("failed");
-    expect(TERMINAL_EVENT_STATUS.get(EVENT.executionInterrupted)).toBe("stopped");
-    expect(TERMINAL_EVENT_STATUS.get(EVENT.idle)).toBe("unknown");
-    expect(TERMINAL_EVENT_STATUS.has(EVENT.deleted)).toBe(false);
-    expect(TERMINAL_EVENT_STATUS.has(EVENT.executionStarted)).toBe(false);
-    expect(TERMINAL_EVENT_STATUS.has(EVENT.status)).toBe(false);
-    expect(TERMINAL_EVENT_STATUS.has(EVENT.shellStarted)).toBe(false);
-    expect(TERMINAL_EVENT_STATUS.has(EVENT.shellEnded)).toBe(false);
+  test("maps terminal and non-terminal events in the registry", () => {
+    expect(EVENT_META[EVENT.executionSucceeded]).toEqual({
+      kind: "terminal",
+      status: "finished",
+    });
+    expect(EVENT_META[EVENT.executionFailed]).toEqual({
+      kind: "terminal",
+      status: "failed",
+    });
+    expect(EVENT_META[EVENT.executionInterrupted]).toEqual({
+      kind: "terminal",
+      status: "stopped",
+    });
+    expect(EVENT_META[EVENT.idle]).toEqual({ kind: "terminal", status: "unknown" });
+    expect(EVENT_META[EVENT.deleted]).toEqual({ kind: "deleted" });
+    expect(EVENT_META[EVENT.executionStarted]).toEqual({ kind: "started" });
+    expect(EVENT_META[EVENT.status]).toEqual({ kind: "status" });
+    expect(EVENT_META[EVENT.shellStarted]).toEqual({ kind: "background" });
+    expect(EVENT_META[EVENT.shellEnded]).toEqual({ kind: "background" });
+    expect(EVENT_META[EVENT.synthetic]).toEqual({ kind: "background" });
+    expect(EVENT_META[EVENT.inboxEnqueued]).toEqual({ kind: "background" });
   });
 
-  test("does not subscribe to synthetic messages", () => {
-    expect(EVENT_TYPES).not.toContain("session.synthetic");
+  test("subscribes to synthetic and inbox notices for shell completion cleanup", () => {
+    expect(EVENT_TYPES).toContain("session.synthetic");
+    expect(EVENT_META["session.synthetic"]).toEqual({ kind: "background" });
+    expect(EVENT_TYPES).toContain("session.inbox.enqueued");
+    expect(EVENT_META["session.inbox.enqueued"]).toEqual({ kind: "background" });
   });
 });

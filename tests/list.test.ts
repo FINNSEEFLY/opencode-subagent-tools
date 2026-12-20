@@ -197,7 +197,7 @@ describe("list", () => {
   });
 
   test("binds a cursor to its tool, root, and status filter", async () => {
-    const h = makeHarness();
+    const h = makeHarness({ options: { readPolicy: "all" } });
     for (let i = 0; i < 3; i++) createChild(h, `ses_${i}`, "ses_parent");
     h.addSession("ses_other_parent", "ses_root");
     cleanups.push(await h.setup());
@@ -224,10 +224,6 @@ describe("list", () => {
           { limit: 1, cursor, parentID: "ses_other_parent" },
           { sessionID: "ses_parent" },
         ),
-    ).rejects.toThrow("Invalid cursor");
-
-    await expect(
-      h.tools.get("cancel_descendants").execute({ cursor }, { sessionID: "ses_parent" }),
     ).rejects.toThrow("Invalid cursor");
   });
 
@@ -297,6 +293,25 @@ describe("list", () => {
     expect(limit.maximum).toBe(2);
   });
 
+  test("rejects a non-integer or out-of-range limit and accepts 1..maxListRows", async () => {
+    const h = makeHarness({ options: { limits: { maxListRows: 2 } } });
+    for (let i = 0; i < 3; i++) createChild(h, `ses_${i}`, "ses_parent");
+    cleanups.push(await h.setup());
+
+    for (const limit of [0, 3, 1.5, "2", Number.NaN, Number.POSITIVE_INFINITY, null]) {
+      await expect(
+        h.tools.get("list").execute({ limit }, { sessionID: "ses_parent" }),
+      ).rejects.toThrow("limit");
+    }
+
+    for (const limit of [1, 2]) {
+      const result = await h.tools
+        .get("list")
+        .execute({ limit }, { sessionID: "ses_parent" });
+      expect(result.output.rows).toHaveLength(limit);
+    }
+  });
+
   test("scopes a named parent to its subtree", async () => {
     const h = makeHarness();
     createChild(h, "ses_mid", "ses_parent", "mid");
@@ -312,20 +327,27 @@ describe("list", () => {
     expect(result.content).not.toContain("agent=mid");
   });
 
-  test("allows a foreign parent for read-only list", async () => {
+  test("denies a foreign parent under the default readPolicy", async () => {
     const h = makeHarness();
+    h.sessions.set("ses_other_parent", {
+      id: "ses_other_parent",
+      agent: "general",
+      title: "Other root",
+      time: { created: 1, updated: 2 },
+    });
     createChild(h, "ses_other", "ses_other_parent");
     createChild(h, "ses_foreign_child", "ses_other");
     cleanups.push(await h.setup());
 
-    const result = await h.tools
-      .get("list")
-      .execute({ parentID: "ses_other" }, { sessionID: "ses_parent" });
-    expect(listOf(result, "ses_foreign_child")).toBeDefined();
+    await expect(
+      h.tools.get("list").execute({ parentID: "ses_other" }, { sessionID: "ses_parent" }),
+    ).rejects.toThrow(
+      "Refusing: ses_other is outside the caller's read scope (readPolicy: descendants).",
+    );
   });
 
-  test("accepts any parent for read-only list and keeps no-parent list scoped", async () => {
-    const h = makeHarness();
+  test("readPolicy all accepts any parent and keeps no-parent list scoped", async () => {
+    const h = makeHarness({ options: { readPolicy: "all" } });
     h.addSession("ses_other_parent", "ses_root");
     createChild(h, "ses_other", "ses_other_parent");
     cleanups.push(await h.setup());
@@ -337,6 +359,33 @@ describe("list", () => {
 
     const scoped = await h.tools.get("list").execute({}, { sessionID: "ses_parent" });
     expect(scoped.content).toContain("No subagents discovered for ses_parent");
+  });
+
+  test("denies a foreign parent by default and allows the caller's own subtree", async () => {
+    const h = makeHarness();
+    h.sessions.set("ses_other_parent", {
+      id: "ses_other_parent",
+      agent: "general",
+      title: "Other root",
+      time: { created: 1, updated: 2 },
+    });
+    createChild(h, "ses_other", "ses_other_parent");
+    h.addSession("ses_parent", "ses_root");
+    createChild(h, "ses_child", "ses_parent");
+    cleanups.push(await h.setup());
+
+    await expect(
+      h.tools
+        .get("list")
+        .execute({ parentID: "ses_other_parent" }, { sessionID: "ses_parent" }),
+    ).rejects.toThrow(
+      "Refusing: ses_other_parent is outside the caller's read scope (readPolicy: descendants).",
+    );
+
+    const own = await h.tools
+      .get("list")
+      .execute({ parentID: "ses_parent" }, { sessionID: "ses_parent" });
+    expect(listOf(own, "ses_child")).toBeDefined();
   });
 
   test("reports when no children are discovered", async () => {
@@ -421,6 +470,20 @@ describe("list", () => {
       .execute({ statuses: ALL_STATUSES }, { sessionID: "ses_parent" });
     expect(listOf(result, "ses_sec")).toContain("age=59s");
     expect(listOf(result, "ses_min")).toContain("age=59m");
+  });
+
+  test("shows age in days for older sessions", async () => {
+    const h = makeHarness();
+    const now = Date.now();
+    h.addSession("ses_days", "ses_parent", {
+      time: { created: now - 50 * 60 * 60 * 1000, updated: now - 50 * 60 * 60 * 1000 },
+    });
+    cleanups.push(await h.setup());
+
+    const result = await h.tools
+      .get("list")
+      .execute({ statuses: ALL_STATUSES }, { sessionID: "ses_parent" });
+    expect(listOf(result, "ses_days")).toContain("age=2d");
   });
 
   test("shows age as unknown when the session has no timestamps", async () => {
@@ -660,7 +723,18 @@ describe("tool errors", () => {
 
     await expect(
       h.tools.get("list").execute({ parentID: "ses_other" }, { sessionID: "ses_parent" }),
-    ).rejects.toThrow("could not be read");
+    ).rejects.toThrow(
+      "Refusing: ses_other could not be verified through the server's session tree.",
+    );
+  });
+
+  test("list unknown parent under readPolicy all reports an unreadable target", async () => {
+    const h = makeHarness({ options: { readPolicy: "all" } });
+    cleanups.push(await h.setup());
+
+    await expect(
+      h.tools.get("list").execute({ parentID: "ses_other" }, { sessionID: "ses_parent" }),
+    ).rejects.toThrow("Refusing: ses_other could not be read from the server.");
   });
 
   test("usage unknown session throws a tool error", async () => {
@@ -671,7 +745,9 @@ describe("tool errors", () => {
       h.tools
         .get("usage")
         .execute({ sessionID: "ses_unknown" }, { sessionID: "ses_parent" }),
-    ).rejects.toThrow("could not be read");
+    ).rejects.toThrow(
+      "Refusing: ses_unknown could not be verified through the server's session tree.",
+    );
   });
 
   test("escapes quotes and control characters in text rows", async () => {
@@ -741,60 +817,49 @@ describe("tool errors", () => {
 
     await expect(
       h.tools
-        .get("cancel")
-        .execute({ sessionID: "ses_bad id" }, { sessionID: "ses_parent" }),
+        .get("send")
+        .execute(
+          { sessionID: "ses_bad id", text: "go", mode: "steer" },
+          { sessionID: "ses_parent" },
+        ),
     ).rejects.toThrow("sessionID is invalid");
     await expect(
       h.tools
-        .get("cancel")
-        .execute({ sessionID: `ses_${"a".repeat(80)}` }, { sessionID: "ses_parent" }),
+        .get("send")
+        .execute(
+          { sessionID: `ses_${"a".repeat(80)}`, text: "go", mode: "steer" },
+          { sessionID: "ses_parent" },
+        ),
     ).rejects.toThrow("sessionID is invalid");
     await expect(
       h.tools
         .get("list")
         .execute({ parentID: `ses_${"a".repeat(80)}` }, { sessionID: "ses_parent" }),
     ).rejects.toThrow("parentID is invalid");
+    expect(h.calls.prompt).toHaveLength(0);
   });
 
-  test("cancel self throws a tool error in both formats", async () => {
-    const h = makeHarness();
-    cleanups.push(await h.setup());
-
-    for (const format of ["json", "text"] as const) {
-      await expect(
-        h.tools
-          .get("cancel")
-          .execute({ sessionID: "ses_parent", format }, { sessionID: "ses_parent" }),
-      ).rejects.toThrow("cannot control itself");
-    }
-  });
-
-  test("steer and context unknown targets throw tool errors", async () => {
+  test("send steer and context unknown targets throw tool errors", async () => {
     const h = makeHarness();
     cleanups.push(await h.setup());
 
     await expect(
       h.tools
-        .get("steer")
-        .execute({ sessionID: "ses_unknown", text: "go" }, { sessionID: "ses_parent" }),
+        .get("send")
+        .execute(
+          { sessionID: "ses_unknown", text: "go", mode: "steer" },
+          { sessionID: "ses_parent" },
+        ),
     ).rejects.toThrow("could not be verified");
 
     await expect(
       h.tools
-        .get("context")
-        .execute({ sessionID: "ses_unknown", text: "note" }, { sessionID: "ses_parent" }),
+        .get("send")
+        .execute(
+          { sessionID: "ses_unknown", text: "note", mode: "context" },
+          { sessionID: "ses_parent" },
+        ),
     ).rejects.toThrow("could not be verified");
-  });
-
-  test("cancel_descendants invalid cursor throws a tool error", async () => {
-    const h = makeHarness();
-    cleanups.push(await h.setup());
-
-    await expect(
-      h.tools
-        .get("cancel_descendants")
-        .execute({ cursor: "not-a-cursor" }, { sessionID: "ses_parent" }),
-    ).rejects.toThrow("Invalid cursor");
   });
 
   test("errors throw when structured output is disabled", async () => {
@@ -829,8 +894,11 @@ describe("tool errors", () => {
 
     try {
       await h.tools
-        .get("cancel")
-        .execute({ sessionID: "ses_parent" }, { sessionID: "ses_parent" });
+        .get("send")
+        .execute(
+          { sessionID: "ses_parent", text: "go", mode: "steer" },
+          { sessionID: "ses_parent" },
+        );
       throw new Error("expected a refusal");
     } catch (error) {
       expect((error as { _tag?: string })._tag).toBe("Tool.Error");

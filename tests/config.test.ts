@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { LIMIT_KEYS, LIMIT_SPECS, resolveConfig } from "../src/config";
+import { LIMIT_KEYS, LIMIT_SPECS, READ_POLICIES, resolveConfig } from "../src/config";
 
 describe("config limits", () => {
   test("defaults come from LIMIT_SPECS", () => {
@@ -16,7 +16,6 @@ describe("config limits", () => {
         maxDiscoveryDepth: 2.9,
         maxDiscoveryPages: 999,
         maxListRows: -1,
-        maxCancelBatch: "many",
         maxTextLength: 999999,
       },
     });
@@ -25,7 +24,6 @@ describe("config limits", () => {
     expect(config.limits.maxDiscoveryDepth).toBe(2);
     expect(config.limits.maxDiscoveryPages).toBe(50);
     expect(config.limits.maxListRows).toBe(1);
-    expect(config.limits.maxCancelBatch).toBe(20);
     expect(config.limits.maxTextLength).toBe(32000);
   });
 
@@ -35,5 +33,24 @@ describe("config limits", () => {
     });
     expect(config.limits.maxListRows).toBe(3);
     expect("unknownLimit" in config.limits).toBe(false);
+  });
+});
+
+describe("config readPolicy", () => {
+  test("readPolicy defaults to descendants", () => {
+    expect(resolveConfig({}).readPolicy).toBe("descendants");
+  });
+
+  test("readPolicy accepts each exact value", () => {
+    for (const value of READ_POLICIES) {
+      expect(resolveConfig({ readPolicy: value }).readPolicy).toBe(value);
+    }
+  });
+
+  test("an invalid readPolicy falls back to descendants", () => {
+    expect(resolveConfig({ readPolicy: "ALL" }).readPolicy).toBe("descendants");
+    expect(resolveConfig({ readPolicy: "bogus" }).readPolicy).toBe("descendants");
+    expect(resolveConfig({ readPolicy: " all " }).readPolicy).toBe("descendants");
+    expect(resolveConfig({ readPolicy: 42 }).readPolicy).toBe("descendants");
   });
 });

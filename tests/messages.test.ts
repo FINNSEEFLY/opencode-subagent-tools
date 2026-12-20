@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createSendMessage, isDelivery, isSendKind } from "../src/messages";
+import { createSendMessage, isDelivery, isSendMode } from "../src/messages";
 
 const makeSend = (
   session: Record<string, unknown> = {},
@@ -26,13 +26,19 @@ const makeSend = (
 const context = { sessionID: "ses_parent" };
 
 describe("send message dispatch", () => {
-  test("recognizes only known deliveries and kinds", () => {
+  test("recognizes only known deliveries", () => {
     expect(isDelivery("steer")).toBe(true);
     expect(isDelivery("queue")).toBe(true);
     expect(isDelivery("toString")).toBe(false);
-    expect(isSendKind("prompt")).toBe(true);
-    expect(isSendKind("synthetic")).toBe(true);
-    expect(isSendKind("__proto__")).toBe(false);
+    expect(isDelivery("__proto__")).toBe(false);
+  });
+
+  test("recognizes only known send modes", () => {
+    expect(isSendMode("steer")).toBe(true);
+    expect(isSendMode("queue")).toBe(true);
+    expect(isSendMode("context")).toBe(true);
+    expect(isSendMode("toString")).toBe(false);
+    expect(isSendMode("__proto__")).toBe(false);
   });
 
   test("dispatches synthetic messages without calling prompt", async () => {

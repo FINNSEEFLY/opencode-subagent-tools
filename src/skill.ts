@@ -5,8 +5,9 @@ import { Skill, type Plugin } from "@opencode/plugin";
 export const SKILL_ID = "subagent-tools";
 export const SKILL_NAME = "Subagent Tools";
 export const SKILL_DESCRIPTION =
-  "Use the subagent tools to list, steer, queue, cancel, and inject context into OpenCode subagents. " +
-  "Covers delivery modes, soft interrupts, read-back lag, parent wake, nested depth, and permissions.";
+  "Use the subagent tools to inspect and message OpenCode subagent sessions. " +
+  'Use this skill whenever you launch a subagent with the built-in subagent tool, or need to check on, message, or follow up with a child or descendant session — for example when the user asks to send an instruction, correction, or follow-up to an existing subagent, when a child seems stuck, waits on a permission, edits the wrong file, runs expensive background work, or when a <subagent> report arrives with state="running". ' +
+  "Covers the list, usage, activity, and send tools, plus read policy, permissions, nested descendants, and token and context usage.";
 export const SKILL_PATH = fileURLToPath(new URL("../SKILL.md", import.meta.url));
 
 /** Read the name/description from a SKILL.md frontmatter block and return the body. */
@@ -50,8 +51,8 @@ export const registerSkill = async (skill: Plugin.Context["skill"]) => {
         content: parsed.content,
       });
     });
-  } catch (error) {
-    console.error("subagent-tools: failed to register SKILL.md", error);
+  } catch {
+    // A missing or unreadable SKILL.md only skips the optional guide.
     return undefined;
   }
 };

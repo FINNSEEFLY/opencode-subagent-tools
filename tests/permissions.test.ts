@@ -7,19 +7,25 @@ describe("permissions", () => {
     cleanups.push(await h.setup());
 
     await h.tools
-      .get("cancel")
-      .execute({ sessionID: "ses_child" }, { sessionID: "ses_parent" });
+      .get("send")
+      .execute(
+        { sessionID: "ses_child", text: "go", mode: "steer" },
+        { sessionID: "ses_parent" },
+      );
     await h.tools
-      .get("steer")
-      .execute({ sessionID: "ses_child", text: "go" }, { sessionID: "ses_parent" });
+      .get("send")
+      .execute(
+        { sessionID: "ses_child", text: "next", mode: "queue" },
+        { sessionID: "ses_parent" },
+      );
     await h.tools
-      .get("queue")
-      .execute({ sessionID: "ses_child", text: "next" }, { sessionID: "ses_parent" });
-    await h.tools
-      .get("context")
-      .execute({ sessionID: "ses_child", text: "note" }, { sessionID: "ses_parent" });
+      .get("send")
+      .execute(
+        { sessionID: "ses_child", text: "note", mode: "context" },
+        { sessionID: "ses_parent" },
+      );
 
-    expect(h.calls.permission).toHaveLength(4);
+    expect(h.calls.permission).toHaveLength(3);
     expect(h.calls.permission.every((call) => call.action === "subagent.control")).toBe(
       true,
     );
@@ -32,10 +38,41 @@ describe("permissions", () => {
     cleanups.push(await h.setup());
 
     await h.tools
-      .get("cancel")
-      .execute({ sessionID: "ses_child" }, { sessionID: "ses_parent" });
+      .get("send")
+      .execute(
+        { sessionID: "ses_child", text: "go", mode: "steer" },
+        { sessionID: "ses_parent" },
+      );
     expect(h.calls.permission).toHaveLength(0);
-    expect(h.calls.interrupt).toHaveLength(1);
+    expect(h.calls.prompt).toHaveLength(1);
+  });
+
+  test("activity does not request subagent.control", async () => {
+    const h = makeHarness({
+      permissionRequests: [
+        {
+          id: "perm_1",
+          sessionID: "ses_child",
+          action: "shell",
+          resources: ["sh_1"],
+        },
+      ],
+    });
+    createChild(h, "ses_child", "ses_parent");
+    cleanups.push(await h.setup());
+
+    const result = await h.tools.get("activity").execute(
+      {
+        sessionID: "ses_child",
+        include: ["state", "pendingPermissions"],
+        format: "json",
+      },
+      { sessionID: "ses_parent" },
+    );
+    expect(result.output.pendingPermissions).toEqual([
+      { id: "perm_1", action: "shell", resources: ["sh_1"] },
+    ]);
+    expect(h.calls.permission).toHaveLength(0);
   });
 
   test("a permission denial surfaces as a tool error and blocks the mutation", async () => {
@@ -49,13 +86,16 @@ describe("permissions", () => {
     let error: unknown;
     try {
       await h.tools
-        .get("cancel")
-        .execute({ sessionID: "ses_child" }, { sessionID: "ses_parent" });
+        .get("send")
+        .execute(
+          { sessionID: "ses_child", text: "go", mode: "steer" },
+          { sessionID: "ses_parent" },
+        );
     } catch (caught) {
       error = caught;
     }
     expect(String(error)).toContain("permission denied by policy");
-    expect(h.calls.interrupt).toHaveLength(0);
+    expect(h.calls.prompt).toHaveLength(0);
   });
 
   test("passes the originating tool call to the permission API", async () => {
@@ -64,9 +104,9 @@ describe("permissions", () => {
     cleanups.push(await h.setup());
 
     await h.tools
-      .get("cancel")
+      .get("send")
       .execute(
-        { sessionID: "ses_child" },
+        { sessionID: "ses_child", text: "go", mode: "steer" },
         { sessionID: "ses_parent", agent: "build", messageID: "msg_1", id: "call_1" },
       );
 
@@ -89,14 +129,14 @@ describe("permissions", () => {
       throw denied;
     };
 
-    for (const [tool, input] of [
-      ["steer", { sessionID: "ses_child", text: "go" }],
-      ["queue", { sessionID: "ses_child", text: "next" }],
-      ["context", { sessionID: "ses_child", text: "note" }],
+    for (const input of [
+      { sessionID: "ses_child", text: "go", mode: "steer" },
+      { sessionID: "ses_child", text: "next", mode: "queue" },
+      { sessionID: "ses_child", text: "note", mode: "context" },
     ] as const) {
       let caught: unknown;
       try {
-        await h.tools.get(tool).execute(input, { sessionID: "ses_parent" });
+        await h.tools.get("send").execute(input, { sessionID: "ses_parent" });
       } catch (error) {
         caught = error;
       }
@@ -107,7 +147,7 @@ describe("permissions", () => {
     expect(h.calls.synthetic).toHaveLength(0);
   });
 
-  test("cancel does not interrupt after the signal is aborted during permission evaluation", async () => {
+  test("send does not admit after the signal is aborted during permission evaluation", async () => {
     const h = makeHarness();
     createChild(h, "ses_child", "ses_parent");
     cleanups.push(await h.setup());
@@ -118,36 +158,16 @@ describe("permissions", () => {
 
     await expect(
       h.tools
-        .get("cancel")
+        .get("send")
         .execute(
-          { sessionID: "ses_child" },
-          { sessionID: "ses_parent", signal: controller.signal },
-        ),
-    ).rejects.toThrow("Aborted before the interrupt");
-    expect(h.calls.interrupt).toHaveLength(0);
-  });
-
-  test("steer does not admit after the signal is aborted during permission evaluation", async () => {
-    const h = makeHarness();
-    createChild(h, "ses_child", "ses_parent");
-    cleanups.push(await h.setup());
-    const controller = new AbortController();
-    h.ctx.permission.assert = async () => {
-      controller.abort();
-    };
-
-    await expect(
-      h.tools
-        .get("steer")
-        .execute(
-          { sessionID: "ses_child", text: "go" },
+          { sessionID: "ses_child", text: "go", mode: "steer" },
           { sessionID: "ses_parent", signal: controller.signal },
         ),
     ).rejects.toThrow("Aborted before the message");
     expect(h.calls.prompt).toHaveLength(0);
   });
 
-  test("permission denial blocks steer and context", async () => {
+  test("permission denial blocks send steer and context", async () => {
     const h = makeHarness();
     createChild(h, "ses_child", "ses_parent");
     cleanups.push(await h.setup());
@@ -158,8 +178,11 @@ describe("permissions", () => {
     let steerError: unknown;
     try {
       await h.tools
-        .get("steer")
-        .execute({ sessionID: "ses_child", text: "go" }, { sessionID: "ses_parent" });
+        .get("send")
+        .execute(
+          { sessionID: "ses_child", text: "go", mode: "steer" },
+          { sessionID: "ses_parent" },
+        );
     } catch (caught) {
       steerError = caught;
     }
@@ -168,8 +191,11 @@ describe("permissions", () => {
     let contextError: unknown;
     try {
       await h.tools
-        .get("context")
-        .execute({ sessionID: "ses_child", text: "note" }, { sessionID: "ses_parent" });
+        .get("send")
+        .execute(
+          { sessionID: "ses_child", text: "note", mode: "context" },
+          { sessionID: "ses_parent" },
+        );
     } catch (caught) {
       contextError = caught;
     }

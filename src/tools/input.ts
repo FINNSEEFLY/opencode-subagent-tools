@@ -4,7 +4,6 @@ import { normalizeSessionID } from "../session";
 import { clipText, maxLengthError } from "../text";
 import type { OutputStrategy } from "./output";
 
-export const MAX_REASON_LENGTH = 500;
 export const MAX_DESCRIPTION_LENGTH = 200;
 
 export type ResponseFormat = OutputFormat;
@@ -13,7 +12,7 @@ export interface ToolInput {
   sessionID?: string;
   parentID?: string;
   text?: string;
-  reason?: string;
+  mode?: string;
   description?: string;
   statuses?: string[];
   active?: boolean;
@@ -21,6 +20,9 @@ export interface ToolInput {
   limit?: number;
   cursor?: string;
   format?: ResponseFormat;
+  include?: string[];
+  toolCalls?: unknown;
+  maxChars?: number;
   includeDescendants?: boolean;
   resume?: boolean;
 }
@@ -50,7 +52,39 @@ export const readOptionalSessionID = (value: unknown): string | undefined => {
   return normalizeSessionID(value);
 };
 
+export const readOptionalBoolean = (
+  value: unknown,
+  field: string,
+  detail = "",
+): { value?: boolean; error?: string } => {
+  if (value === undefined) return {};
+  if (typeof value === "boolean") return { value };
+  return { error: `${field} must be a boolean${detail}.` };
+};
+
+export const readBoundedInteger = (
+  value: unknown,
+  fallback: number,
+  min: number,
+  max: number,
+  field: string,
+): number => {
+  if (value === undefined) return fallback;
+  if (typeof value !== "number" || !Number.isInteger(value)) {
+    return toolError(`${field} must be a whole number from ${min} to ${max}.`);
+  }
+  if (value < min || value > max) {
+    return toolError(
+      `${field} is out of range; use a whole number from ${min} to ${max}.`,
+    );
+  }
+  return value;
+};
+
 export const requireText = (value: unknown, max: number): string => {
+  if (value !== undefined && typeof value !== "string") {
+    return toolError("text must be a string.");
+  }
   const text = clipText(value, max);
   if (!text) return toolError(REQUIRED_TEXT);
   return text;
@@ -61,6 +95,9 @@ export const readTextField = (
   max: number,
   field: string,
 ): { text?: string; error?: string } => {
+  if (value !== undefined && typeof value !== "string") {
+    return { error: `${field} must be a string.` };
+  }
   const error = maxLengthError(value, max, field);
   if (error) return { error };
   return { text: clipText(value, max) };

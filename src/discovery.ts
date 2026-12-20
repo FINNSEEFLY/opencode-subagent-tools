@@ -112,10 +112,6 @@ export const createDiscovery = ({
       const children = await listChildren(current.id, signal);
       if (!children.complete) complete = false;
       for (const info of children.items) {
-        if (discovered >= maxDiscoveryNodes) {
-          complete = false;
-          break;
-        }
         const id = normalizeSessionID(info.id);
         if (!id) {
           complete = false;
@@ -127,14 +123,13 @@ export const createDiscovery = ({
           complete = false;
           continue;
         }
+        if (discovered >= maxDiscoveryNodes) {
+          return { items, complete: false };
+        }
         seen.add(id);
         items.push(info);
         discovered++;
         queue.push({ id, depth: current.depth + 1 });
-      }
-      if (discovered >= maxDiscoveryNodes) {
-        complete = false;
-        break;
       }
     }
     return { items, complete };
@@ -153,7 +148,7 @@ export const createDiscovery = ({
     return { rows, complete: discovery.complete };
   };
 
-  return { listChildren, discoverSubtree, discoverRows };
+  return { discoverRows };
 };
 
 export type Discovery = ReturnType<typeof createDiscovery>;

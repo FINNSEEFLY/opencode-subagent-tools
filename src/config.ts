@@ -22,6 +22,22 @@ export const isSessionControlPolicy = (value: unknown): value is SessionControlP
   typeof value === "string" &&
   (SESSION_CONTROL_POLICIES as readonly string[]).includes(value);
 
+export const READ_POLICY = {
+  /** Session reads are disabled, including the caller's own session. */
+  none: "none",
+  /** Only the calling session and its descendants. */
+  descendants: "descendants",
+  /** Any readable session. */
+  all: "all",
+} as const;
+
+export type ReadPolicy = (typeof READ_POLICY)[keyof typeof READ_POLICY];
+
+export const READ_POLICIES: readonly ReadPolicy[] = Object.values(READ_POLICY);
+
+export const isReadPolicy = (value: unknown): value is ReadPolicy =>
+  typeof value === "string" && (READ_POLICIES as readonly string[]).includes(value);
+
 export const OUTPUT_FORMAT = {
   text: "text",
   json: "json",
@@ -55,9 +71,7 @@ export const LIMIT_SPECS = {
   maxDiscoveryPages: { default: 5, min: 1, max: 50 },
   /** Maximum rows returned by list per call. */
   maxListRows: { default: 20, min: 1, max: 50 },
-  /** Maximum children interrupted by cancel_descendants per call. */
-  maxCancelBatch: { default: 20, min: 1, max: 50 },
-  /** Maximum characters accepted by steer, queue, and context. */
+  /** Maximum characters accepted in send text. */
   maxTextLength: { default: 16000, min: 1, max: 32000 },
 } as const;
 
@@ -77,13 +91,20 @@ export interface Options {
    */
   enforcePermissions?: boolean;
   /**
-   * Who mutating tools may target. Defaults to `"descendants"` (the calling
-   * session's subtree). `"all-except-ancestors"` allows foreign sessions but
-   * refuses the caller's parent chain. `"all"` allows any session except the
-   * caller itself. Read-only tools are not restricted by this option.
+   * Who `send` may target. Defaults to `"descendants"` (the calling session's
+   * subtree). `"all-except-ancestors"` allows foreign sessions but refuses the
+   * caller's parent chain. `"all"` allows any session except the caller itself.
+   * Read-only tools are not restricted by this option.
    */
   sessionControlPolicy?: SessionControlPolicy | string;
-  /** Tool namespace; tools become `<namespace>_list`, `<namespace>_cancel`, ... */
+  /**
+   * Which sessions the read-only tools may inspect. Defaults to
+   * `"descendants"`: the calling session and its subtree. `"all"` allows any
+   * readable session; `"none"` disables reads, including the caller's own.
+   * Values are exact and case-sensitive. Does not affect mutations.
+   */
+  readPolicy?: ReadPolicy | string;
+  /** Tool namespace; tools become `<namespace>_list`, `<namespace>_usage`, ... */
   namespace?: string;
   /**
    * Output formats the tools may return. `"text"` returns only the
@@ -103,6 +124,7 @@ export interface Config {
   namespace: string;
   enforcePermissions: boolean;
   sessionControlPolicy: SessionControlPolicy;
+  readPolicy: ReadPolicy;
   allowedOutputFormats: readonly OutputFormat[];
   registerSkill: boolean;
   limits: ResolvedLimits;
@@ -136,6 +158,9 @@ export const resolveConfig = (raw: unknown): Config => {
     sessionControlPolicy: isSessionControlPolicy(options.sessionControlPolicy)
       ? options.sessionControlPolicy
       : SESSION_CONTROL_POLICY.descendants,
+    readPolicy: isReadPolicy(options.readPolicy)
+      ? options.readPolicy
+      : READ_POLICY.descendants,
     allowedOutputFormats: normalizeOutputFormats(options.allowedOutputFormats),
     registerSkill: options.registerSkill !== false,
     limits: resolveLimits(options.limits),

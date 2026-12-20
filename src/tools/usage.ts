@@ -13,13 +13,14 @@ import type { Discovery } from "../discovery";
 import { errorMessage, toolError } from "../errors";
 import { compactNumber, formatCost } from "../format";
 import type { LiveStore } from "../live-state";
-import type {
-  ModelInfoLike,
-  ModelRefLike,
-  SessionInfoLike,
-  UsageMessage,
+import {
+  normalizeSessionID,
+  type ModelInfoLike,
+  type ModelRefLike,
+  type UsageMessage,
 } from "../session";
 import { RUN_STATUS, RUN_STATUSES, type RunStatus } from "../status";
+import { escapeText } from "../text";
 import {
   CONTEXT_USAGE,
   TOKEN_USAGE_SCHEMA,
@@ -30,7 +31,7 @@ import {
   type LastRequestUsage,
   type TokenUsage,
 } from "../tokens";
-import { readToolInput, requireSessionID } from "./input";
+import { readOptionalBoolean, readToolInput, requireSessionID } from "./input";
 import { TOOL } from "./names";
 import { formatPropertyDescription, resolveToolOutputStrategy } from "./output";
 
@@ -185,7 +186,7 @@ export const registerUsageTool = (
       "Read cost, tokens, current context, status, and activity for a session. " +
       "Returns own cumulative cost and tokens, the current context footprint, the model context limit when available, and optional tree totals. " +
       "`status` is the execution status; `active` covers the session's own execution or background work. " +
-      "Read-only; any session ID is accepted. " +
+      "Read-only; the target must be readable under readPolicy. " +
       "Values are as of the last persisted step and may lag while the session is active or unknown.",
     input: {
       type: "object",
@@ -207,28 +208,18 @@ export const registerUsageTool = (
     execute: async (rawInput, context) => {
       const { input, format } = readToolInput(rawInput, outputStrategy);
       const sessionID = requireSessionID(input?.sessionID);
+      const includeDescendantsField = readOptionalBoolean(
+        input?.includeDescendants,
+        "includeDescendants",
+      );
+      if (includeDescendantsField.error) return toolError(includeDescendantsField.error);
+      const includeDescendants = includeDescendantsField.value === true;
 
-      let info: SessionInfoLike | undefined;
-      try {
-        info = await access.readTarget(sessionID, context);
-      } catch (error) {
-        return toolError(errorMessage(error));
-      }
-      if (!info) {
-        const fetched = await access.getSession(sessionID, context?.signal);
-        if (!fetched.ok) {
-          return toolError(
-            `Usage unavailable for ${sessionID}: session could not be read.`,
-          );
-        }
-        info = fetched.info;
-      }
-      if (!info) {
-        return toolError(`Usage unavailable for ${sessionID}: session not found.`);
-      }
+      const info = await access.readTarget(sessionID, context);
       if (context?.signal?.aborted) {
         return toolError("Aborted before usage was read.");
       }
+      const warnings: string[] = [];
 
       // A tool call proves the caller is executing, even when the last
       // persisted run ended earlier. Do not report a finished status for self.
@@ -244,7 +235,6 @@ export const registerUsageTool = (
         typeof info.cost === "number" && Number.isFinite(info.cost)
           ? info.cost
           : undefined;
-      const warnings: string[] = [];
 
       let messages: UsageMessage[] | undefined;
       try {
@@ -297,8 +287,13 @@ export const registerUsageTool = (
         (contextUsage?.kind === CONTEXT_USAGE.usage ? contextUsage.model : undefined);
       let contextLimit: number | undefined;
       if (modelRef?.providerID && modelRef.id) {
+        if (context?.signal?.aborted) {
+          return toolError("Aborted while reading usage.");
+        }
         try {
-          const catalog = (await model.list()) as { data?: ModelInfoLike[] };
+          const catalog = (await model.list(undefined, {
+            signal: context?.signal,
+          })) as { data?: ModelInfoLike[] };
           const models = catalog?.data ?? [];
           const found = models.find(
             (item) =>
@@ -322,7 +317,7 @@ export const registerUsageTool = (
 
       let tree: TreeUsage | undefined;
       let subtreeActive: boolean | undefined;
-      if (input.includeDescendants === true) {
+      if (includeDescendants) {
         const found = await discovery.discoverRows(sessionID, context?.signal);
         if (context?.signal?.aborted) {
           return toolError("Aborted while reading tree usage.");
@@ -358,8 +353,9 @@ export const registerUsageTool = (
         }
       }
 
+      const parentID = normalizeSessionID(info.parentID);
       const output: UsageOutput = { sessionID, status, active };
-      if (info.parentID) output.parentID = info.parentID;
+      if (parentID) output.parentID = parentID;
       if (subtreeActive !== undefined) output.subtreeActive = subtreeActive;
       if (backgroundJob) output.backgroundJob = backgroundJob;
       if (usageMayLag) output.usageMayLag = true;
@@ -388,7 +384,7 @@ export const registerUsageTool = (
       if (warnings.length > 0) output.warning = warnings.join("; ");
 
       const lines: string[] = [`Session ${sessionID}`];
-      if (info.parentID) lines.push(`parent=${info.parentID}`);
+      if (parentID) lines.push(`parent=${escapeText(parentID)}`);
       lines.push(`status=${status}${usageMayLag ? " (usage may lag)" : ""}`);
       if (backgroundJob) {
         lines.push(`background=${backgroundJobLabel(backgroundJob)}`);
