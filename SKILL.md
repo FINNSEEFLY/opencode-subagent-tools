@@ -9,7 +9,11 @@ These tools inspect and message OpenCode subagent sessions. They complement the 
 
 ## Messaging a child vs the built-in `subagent` tool
 
-To send a message to a child you already launched, use `send` for any instruction, correction, change of scope, or follow-up. The built-in `subagent` tool with a `sessionID` also steers a running child and can switch its agent or model, but it requires `agent`, `description`, and `prompt`; it has no `queue` or `context` mode and no `resume: false` option, so it cannot accept a message for an idle child without waking it. Use `send` for those modes and for the plugin's permissions and policies. The default `mode: "steer"` adds the message at the child's next model request; see [send](#send) for the three modes.
+To message a child you already launched, use `send`. It handles instructions, corrections, scope changes, follow-ups, and context notes, and applies this plugin's `subagent.control` permission and `sessionControlPolicy`.
+
+The built-in `subagent` tool with a `sessionID` also steers a running child and can switch its agent or model. It requires `agent`, `description`, and `prompt`, has no `queue` or `context` mode, and has no `resume: false` option, so it cannot accept a message for an idle child without waking it. Use it when you need to switch the child's agent or model; use `send` for a plain steer, queue, context, or a message with `resume: false`.
+
+The default `mode: "steer"` delivers the message at the child's next step boundary, between the current step and the next one. It does not interrupt the current step. See [send](#send) for the three modes.
 
 ## Names and namespace
 
@@ -246,7 +250,7 @@ Send a message to one session. `mode` selects the delivery path.
 
 | Mode | Delivery | Default resume | Effect |
 | --- | --- | --- | --- |
-| `steer` | `"steer"` | `true` | Add an instruction at the next model request. |
+| `steer` | `"steer"` | `true` | Deliver an instruction at the next step boundary. |
 | `queue` | `"queue"` | `true` | Start a follow-up turn after the current execution settles. |
 | `context` | `"next-step"` | `false` | Inject a synthetic note without requesting a turn. |
 

@@ -24,7 +24,7 @@ Read these before you rely on the plugin for anything destructive. The tool cont
 
 ## Send
 
-- **Steer mode cannot move a blocking shell.** Delivery waits for the child's next model request, so a blocking shell delays it; see [send](reference.md#send).
+- **Steer mode cannot move a blocking shell.** Delivery waits for the child's next step boundary, so a blocking shell delays it; see [send](reference.md#send).
 - **`queued` can hide other queued prompts.** Because `queued` is inferred rather than read from a server queue, other queued prompts may be ahead of this message. See [send](reference.md#send).
 - **`<subagent>` reports can be stale.** OpenCode sends a `<subagent>` report each time the child goes idle. A report can say `state="running"` and include `Background work still running` when the execution is idle but background work remains. Read the report; do not resume the child just to read its result.
 

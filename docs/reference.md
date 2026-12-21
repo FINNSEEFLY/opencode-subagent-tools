@@ -239,7 +239,7 @@ Context injected into ses_... as msg_... (42 chars).
 - `mode: "context"` with `resume: true`, `description` on steer or queue, an overlong or non-string `description`, or a non-boolean `resume`: `Tool.Error`.
 - An unknown, malformed, or self target, or a target outside `sessionControlPolicy`: `Tool.Error`.
 - A permission denial propagates as a tool denial.
-- Steer delivery waits for the child's next model request; it does not interrupt the current tool call. A blocking shell can delay delivery; see [limitations](limitations.md#send).
+- Steer delivery waits for the child's next step boundary; it does not interrupt the current step. A blocking shell can delay delivery; see [limitations](limitations.md#send).
 - Queue delivery waits for the current execution to settle and does not wait for background jobs.
 - Context is a synthetic note, not a user instruction. An idle child keeps the message pending until its next run.
 - For OpenCode `<subagent>` reports when background work remains, see [limitations](limitations.md#send).

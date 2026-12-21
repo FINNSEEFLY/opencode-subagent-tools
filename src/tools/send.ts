@@ -200,7 +200,7 @@ export const registerSendTool = (editor: ToolEditor, deps: SendDeps) => {
       "Send an instruction, correction, or follow-up message to an existing subagent session. " +
       "Use this tool to message a child you already launched. " +
       "Do not call the built-in subagent tool with its sessionID to pass a message: it also steers a running child, but requires an agent and has no queue, context, or resume:false mode. " +
-      'Mode "steer" (default) adds the instruction at the next model request without interrupting the current run; ' +
+      'Mode "steer" (default) delivers the instruction at the next step boundary without interrupting the current step; ' +
       "it cannot move a blocking shell to the background. " +
       'Mode "queue" starts a follow-up turn after the current execution settles; background jobs are not waited for. ' +
       'Mode "context" injects a synthetic note at the next step boundary without requesting a turn. ' +
